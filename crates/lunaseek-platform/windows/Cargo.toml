@@ -1,0 +1,10 @@
+[package]
+name = "lunaseek-platform-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lunaseek-core = { workspace = true }
+windows = { workspace = true }

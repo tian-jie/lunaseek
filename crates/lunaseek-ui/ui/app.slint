@@ -1,0 +1,257 @@
+component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <color> foreground;
+    callback triggered();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    background: area.has-hover ? (root.foreground.transparentize(80%)) : transparent;
+
+    Text {
+        text: glyph;
+        font-family: "Segoe MDL2 Assets";
+        font-size: 15px;
+        color: foreground;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.triggered();
+        }
+    }
+}
+
+export struct ResultRow {
+    title: string,
+    subtitle: string,
+    can-elevate: bool,
+    can-open-folder: bool,
+    has-icon: bool,
+    icon: image,
+}
+
+export component MainWindow inherits Window {
+    in-out property <[ResultRow]> results;
+    in-out property <string> query;
+    in-out property <int> selected: 0;
+    in-out property <bool> dark: true;
+    in-out property <bool> acrylic: false;
+
+    in-out property <string> notice;
+    callback query-changed(string);
+    callback dismiss();
+    callback activate(int, bool);
+    callback open-folder(int);
+    callback focus-query();
+
+    title: "LunaSeek";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: "Segoe UI Variable";
+    default-font-size: 15px;
+    preferred-width: 680px;
+    min-width: 680px;
+    max-width: 680px;
+    preferred-height: 72px + results.length * 56px + (notice == "" ? 0px : 24px);
+
+    private property <color> panel: root.dark ? (root.acrylic ? #14141455 : #1c1c1cf0) : (root.acrylic ? #ffffff66 : #f4f4f4f2);
+    private property <color> title-color: root.dark ? #fffffff2 : #1a1a1af2;
+    private property <color> muted-color: root.dark ? #ffffff99 : #5c5c5cf2;
+    private property <color> selected-fill: root.dark ? #ffffff22 : #00000012;
+    private property <color> icon-fill: root.dark ? #6ea8fe : #3b6fd8;
+
+    focus-query => {
+        input.focus();
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: panel;
+        border-radius: 8px;
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: results.length > 0 ? 8px : 8px;
+
+            Rectangle {
+                height: 56px;
+
+                if input.text == "" && input.preedit-text == "" : Text {
+                    text: "搜索应用";
+                    color: muted-color;
+                    vertical-alignment: center;
+                    height: 100%;
+                }
+
+                input := TextInput {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    color: title-color;
+                    text <=> root.query;
+                    edited => {
+                        root.query-changed(self.text);
+                    }
+
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.dismiss();
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        if (root.results.length > 0) {
+                            root.selected = Math.max(0, root.selected - 1);
+                        }
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        if (root.results.length > 0) {
+                            root.selected = Math.min(root.results.length - 1, root.selected + 1);
+                        }
+                        return accept;
+                    }
+                    if (event.modifiers.control && event.modifiers.shift && (event.text == "e" || event.text == "E")) {
+                        if (root.results.length > 0) {
+                            root.open-folder(root.selected);
+                        }
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        if (root.results.length > 0) {
+                            root.activate(root.selected, event.modifiers.control);
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+                }
+            }
+
+            if results.length > 0 : VerticalLayout {
+                alignment: start;
+                for item[index] in results : Rectangle {
+                    width: 100%;
+                    height: 56px;
+                    border-radius: 6px;
+                    background: index == root.selected ? selected-fill : transparent;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 12px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    width: 32px;
+                                    alignment: center;
+                                    if item.has-icon : Image {
+                                        source: item.icon;
+                                        width: 32px;
+                                        height: 32px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if !item.has-icon : Rectangle {
+                                        width: 32px;
+                                        height: 32px;
+                                        border-radius: 8px;
+                                        background: icon-fill;
+                                        vertical-stretch: 0;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text {
+                                        text: item.title;
+                                        color: title-color;
+                                        font-size: 15px;
+                                        overflow: elide;
+                                        horizontal-alignment: left;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: 20px;
+                                    }
+                                    if item.subtitle != "" : Text {
+                                        text: item.subtitle;
+                                        color: muted-color;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                        horizontal-alignment: left;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: 16px;
+                                    }
+                                }
+                            }
+
+                            TouchArea {
+                                clicked => {
+                                    root.selected = index;
+                                    root.activate(index, false);
+                                }
+                            }
+                        }
+
+                        // 固定宽度，选中行出现图标时标题和 exe 不再左右挪动。
+                        Rectangle {
+                            width: 92px;
+                            VerticalLayout {
+                                alignment: center;
+                                if index == root.selected : HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 2px;
+                                    IconButton {
+                                        glyph: "\u{E768}";
+                                        foreground: muted-color;
+                                        triggered => {
+                                            root.activate(index, false);
+                                        }
+                                    }
+                                    if item.can-elevate : IconButton {
+                                        glyph: "\u{EA18}";
+                                        foreground: muted-color;
+                                        triggered => {
+                                            root.activate(index, true);
+                                        }
+                                    }
+                                    if item.can-open-folder : IconButton {
+                                        glyph: "\u{E838}";
+                                        foreground: muted-color;
+                                        triggered => {
+                                            root.open-folder(index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if notice != "" : Text {
+                text: notice;
+                height: 24px;
+                font-size: 12px;
+                color: muted-color;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

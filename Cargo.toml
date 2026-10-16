@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lunaseek",
+    "crates/lunaseek-core",
+    "crates/lunaseek-ui",
+    "crates/lunaseek-platform/windows",
+    "crates/lunaseek-platform/macos",
+    "crates/lunaseek-platform/linux",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+lunaseek-core = { path = "crates/lunaseek-core" }
+lunaseek-ui = { path = "crates/lunaseek-ui" }
+lunaseek-platform-windows = { path = "crates/lunaseek-platform/windows" }
+lunaseek-platform-macos = { path = "crates/lunaseek-platform/macos" }
+lunaseek-platform-linux = { path = "crates/lunaseek-platform/linux" }
+slint = { version = "1.18.1", default-features = false, features = [
+    "compat-1-18",
+    "std",
+    "backend-winit",
+    "renderer-skia-opengl",
+    "unstable-winit-030",
+] }
+nucleo-matcher = "0.3.1"
+pinyin = "0.10"
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "ApplicationModel",
+    "ApplicationModel_Core",
+    "Foundation_Collections",
+    "Management_Deployment",
+] }

@@ -9,6 +9,11 @@ publish.workspace = true
 name = "lunaseek"
 path = "src/main.rs"
 
+[[test]]
+name = "macos-window"
+path = "tests/macos_window.rs"
+harness = false
+
 [dependencies]
 lunaseek-core = { workspace = true }
 lunaseek-ui = { workspace = true }
@@ -24,3 +29,9 @@ raw-window-handle = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 lunaseek-platform-linux = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGContext", "CGImage", "CGColorSpace", "CGGeometry", "CGWindow"] }

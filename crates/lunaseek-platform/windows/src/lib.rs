@@ -1,5 +1,7 @@
 //! Windows 窗口材质、系统主题、已安装程序索引和全局热键。
 
+#![cfg(windows)]
+
 mod catalog;
 mod icons;
 

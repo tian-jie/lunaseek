@@ -110,52 +110,80 @@ pub fn search(
     limit: usize,
     now_ms: u64,
 ) -> Vec<QueryHit> {
-    let folded = fold_key(query);
-    if folded.is_empty() || limit == 0 {
-        return Vec::new();
-    }
+    SearchSession::default().search(snapshot, history, query, limit, now_ms)
+}
 
-    let pattern = Pattern::parse(&folded, CaseMatching::Ignore, Normalization::Never);
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut hits = Vec::new();
+pub struct SearchSession {
+    matcher: Matcher,
+    buffer: Vec<char>,
+}
 
-    for record in &snapshot.records {
-        let Some(match_score) = best_field_score(&pattern, &record.keys, &mut matcher) else {
-            continue;
-        };
-        let mut score = match_score;
-        if folded == record.keys.title_folded || folded == record.keys.exe_folded {
-            // 匹配分已经乘过字段权重（含 1000）。完全相等要盖过“更长标题里的一段命中”，
-            // 同时仍远小于一个完全不同字段的高分差距被历史分翻转的风险：历史上限只有 240。
-            score += EXACT_BONUS * 1000;
+impl Default for SearchSession {
+    fn default() -> Self {
+        Self {
+            matcher: Matcher::new(Config::DEFAULT),
+            buffer: Vec::new(),
         }
-        score += history_bonus(history.get(&record.id), now_ms);
-        hits.push(QueryHit {
-            id: record.id.clone(),
-            score,
-        });
     }
-
-    hits.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| title_of(snapshot, &left.id).cmp(title_of(snapshot, &right.id)))
-    });
-    hits.truncate(limit);
-    hits
 }
 
-fn title_of<'a>(snapshot: &'a Snapshot, id: &AppId) -> &'a str {
-    snapshot
-        .records
-        .iter()
-        .find(|record| &record.id == id)
-        .map(|record| record.keys.title_folded.as_str())
-        .unwrap_or("")
+impl SearchSession {
+    pub fn search(
+        &mut self,
+        snapshot: &Snapshot,
+        history: &HashMap<AppId, HistoryScore>,
+        query: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Vec<QueryHit> {
+        let folded = fold_key(query);
+        if folded.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let pattern = Pattern::parse(&folded, CaseMatching::Ignore, Normalization::Never);
+        let mut hits = Vec::new();
+
+        for record in &snapshot.records {
+            let Some(match_score) =
+                best_field_score(&pattern, &record.keys, &mut self.matcher, &mut self.buffer)
+            else {
+                continue;
+            };
+            let mut score = match_score;
+            if folded == record.keys.title_folded || folded == record.keys.exe_folded {
+                // 匹配分已经乘过字段权重（含 1000）。完全相等要盖过“更长标题里的一段命中”，
+                // 同时仍远小于一个完全不同字段的高分差距被历史分翻转的风险：历史上限只有 240。
+                score += EXACT_BONUS * 1000;
+            }
+            score += history_bonus(history.get(&record.id), now_ms);
+            hits.push((
+                QueryHit {
+                    id: record.id.clone(),
+                    score,
+                },
+                record.keys.title_folded.as_str(),
+            ));
+        }
+
+        hits.sort_by(|left, right| {
+            right
+                .0
+                .score
+                .cmp(&left.0.score)
+                .then_with(|| left.1.cmp(right.1))
+        });
+        hits.truncate(limit);
+        hits.into_iter().map(|(hit, _)| hit).collect()
+    }
 }
 
-fn best_field_score(pattern: &Pattern, keys: &MatchKeys, matcher: &mut Matcher) -> Option<i64> {
+fn best_field_score(
+    pattern: &Pattern,
+    keys: &MatchKeys,
+    matcher: &mut Matcher,
+    buf: &mut Vec<char>,
+) -> Option<i64> {
     let fields = [
         (keys.title_folded.as_str(), TITLE_WEIGHT),
         (keys.pinyin_full.as_str(), PINYIN_WEIGHT),
@@ -163,12 +191,11 @@ fn best_field_score(pattern: &Pattern, keys: &MatchKeys, matcher: &mut Matcher) 
         (keys.pinyin_initials.as_str(), INITIALS_WEIGHT),
     ];
     let mut best = None;
-    let mut buf = Vec::new();
     for (field, weight) in fields {
         if field.is_empty() {
             continue;
         }
-        let haystack = Utf32Str::new(field, &mut buf);
+        let haystack = Utf32Str::new(field, buf);
         if let Some(raw) = pattern.score(haystack, matcher) {
             let weighted = raw as i64 * weight;
             best = Some(best.map_or(weighted, |current: i64| current.max(weighted)));
@@ -370,5 +397,57 @@ mod tests {
         ]);
         assert_eq!(search(&snapshot, &HashMap::new(), "tool", 2, 0).len(), 2);
         assert!(search(&snapshot, &HashMap::new(), "tool", 0, 0).is_empty());
+    }
+
+    #[test]
+    fn repeated_queries_reuse_matcher_without_changing_results() {
+        let snapshot = sample(
+            (0..2000)
+                .map(|index| {
+                    let name = format!("微信 Application {index:04}");
+                    record(
+                        &index.to_string(),
+                        &name,
+                        &format!("application{index}"),
+                        "weixin",
+                        "wx",
+                    )
+                })
+                .collect(),
+        );
+        let history = HashMap::new();
+        let mut session = SearchSession::default();
+        let queries = [
+            "app",
+            "Application",
+            "wx",
+            "weixin",
+            "微信",
+            "0001",
+            "",
+            "nomatch",
+        ];
+        let mut timings = Vec::new();
+        for query in queries.into_iter().cycle().take(80) {
+            let started = std::time::Instant::now();
+            let hits = session.search(&snapshot, &history, query, 8, 0);
+            if !query.is_empty() {
+                timings.push(started.elapsed());
+            }
+            assert_eq!(hits, search(&snapshot, &history, query, 8, 0));
+            assert!(hits.len() <= 8);
+        }
+        timings.sort();
+        let p95 = timings[timings.len() * 95 / 100];
+        eprintln!(
+            "2000 applications, reused search: p50={:?}, p95={p95:?}",
+            timings[timings.len() / 2]
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                p95 < std::time::Duration::from_millis(16),
+                "release search must fit within one 16ms frame"
+            );
+        }
     }
 }

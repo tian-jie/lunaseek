@@ -55,15 +55,15 @@ export component MainWindow inherits Window {
     always-on-top: true;
     background: transparent;
     default-font-family: "Segoe UI Variable";
-    default-font-size: 15px;
+    default-font-size: 18px;
     preferred-width: 680px;
     min-width: 680px;
     max-width: 680px;
     preferred-height: 72px + results.length * 56px + (notice == "" ? 0px : 24px);
 
-    private property <color> panel: root.dark ? (root.acrylic ? #14141455 : #1c1c1cf0) : (root.acrylic ? #ffffff66 : #f4f4f4f2);
-    private property <color> title-color: root.dark ? #fffffff2 : #1a1a1af2;
-    private property <color> muted-color: root.dark ? #ffffff99 : #5c5c5cf2;
+    private property <color> panel: root.dark ? (root.acrylic ? #141414d9 : #1c1c1cf2) : (root.acrylic ? #ffffffd9 : #f4f4f4f2);
+    private property <color> title-color: root.dark ? #fffffff2 : #111111;
+    private property <color> muted-color: root.dark ? #ffffffcc : #252525;
     private property <color> selected-fill: root.dark ? #ffffff22 : #00000012;
     private property <color> icon-fill: root.dark ? #6ea8fe : #3b6fd8;
 
@@ -75,10 +75,11 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         background: panel;
-        border-radius: 8px;
+        border-radius: 25px;
+        clip: true;
 
         VerticalLayout {
-            padding-left: 16px;
+            padding-left: 28px;
             padding-right: 12px;
             padding-top: 8px;
             padding-bottom: results.length > 0 ? 8px : 8px;
@@ -87,15 +88,20 @@ export component MainWindow inherits Window {
                 height: 56px;
 
                 if input.text == "" && input.preedit-text == "" : Text {
-                    text: "搜索应用";
+                    text: "type to search";
                     color: muted-color;
+                    font-size: 22px;
+                    horizontal-alignment: left;
                     vertical-alignment: center;
+                    width: 100%;
                     height: 100%;
                 }
 
                 input := TextInput {
                     width: 100%;
                     height: 100%;
+                    font-size: 22px;
+                    horizontal-alignment: left;
                     vertical-alignment: center;
                     color: title-color;
                     text <=> root.query;
@@ -180,22 +186,22 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: item.title;
                                         color: title-color;
-                                        font-size: 15px;
+                                        font-size: 18px;
                                         overflow: elide;
                                         horizontal-alignment: left;
                                         vertical-alignment: center;
                                         width: 100%;
-                                        height: 20px;
+                                        height: 22px;
                                     }
                                     if item.subtitle != "" : Text {
                                         text: item.subtitle;
                                         color: muted-color;
-                                        font-size: 12px;
+                                        font-size: 14px;
                                         overflow: elide;
                                         horizontal-alignment: left;
                                         vertical-alignment: center;
                                         width: 100%;
-                                        height: 16px;
+                                        height: 18px;
                                     }
                                 }
                             }
@@ -247,7 +253,7 @@ export component MainWindow inherits Window {
             if notice != "" : Text {
                 text: notice;
                 height: 24px;
-                font-size: 12px;
+                font-size: 14px;
                 color: muted-color;
                 horizontal-alignment: left;
                 vertical-alignment: center;

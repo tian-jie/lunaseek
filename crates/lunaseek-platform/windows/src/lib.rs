@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -200,8 +201,11 @@ pub fn classify_shell_result(code: isize, elevated: bool) -> LaunchOutcome {
 }
 
 pub fn launch(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
-    let file = wide(file);
-    let args = wide(args);
+    // ShellExecuteW expands variables in the file path, but passes arguments
+    // through unchanged. Shortcut arguments such as "%windir%\System32\virtmgmt.msc"
+    // must be expanded here, matching how Explorer launches a .lnk.
+    let file = wide(&expand_environment(file));
+    let args = wide(&expand_environment(args));
     let verb = wide(if elevated { "runas" } else { "open" });
     let code = unsafe {
         ShellExecuteW(
@@ -228,9 +232,35 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn expand_environment(value: &str) -> String {
+    if value.is_empty() || !value.contains('%') {
+        return value.to_string();
+    }
+    let source = wide(value);
+    let mut capacity = source.len().saturating_mul(2).max(1);
+    unsafe {
+        loop {
+            let mut buffer = vec![0u16; capacity];
+            let written = ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(&mut buffer));
+            if written == 0 {
+                return value.to_string();
+            }
+            let needed = written as usize;
+            if needed <= capacity {
+                let end = buffer
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(needed.saturating_sub(1));
+                return String::from_utf16_lossy(&buffer[..end]);
+            }
+            capacity = needed;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{classify_shell_result, LaunchOutcome};
+    use super::{classify_shell_result, expand_environment, LaunchOutcome};
 
     #[test]
     fn shell_success_is_above_32() {
@@ -245,5 +275,20 @@ mod tests {
     #[test]
     fn missing_file_fails() {
         assert_eq!(classify_shell_result(2, false), LaunchOutcome::Failed);
+    }
+
+    #[test]
+    fn expands_windir_inside_quoted_shortcut_arguments() {
+        let expanded = expand_environment(r#""%windir%\System32\virtmgmt.msc""#);
+        let folded = expanded.to_ascii_lowercase();
+        assert!(folded.starts_with('"'));
+        assert!(folded.ends_with(r#"\system32\virtmgmt.msc""#));
+        assert!(!folded.contains("%windir%"));
+    }
+
+    #[test]
+    fn leaves_arguments_without_variables_unchanged() {
+        let args = r#"/select,"C:\Windows""#;
+        assert_eq!(expand_environment(args), args);
     }
 }

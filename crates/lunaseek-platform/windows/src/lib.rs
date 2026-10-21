@@ -5,85 +5,146 @@
 mod catalog;
 mod icons;
 
-pub use catalog::scan_installed_apps;
+pub use catalog::{custom_app, scan_installed_apps};
 pub use icons::{load_icons, IconRgba};
 
 use std::ffi::c_void;
 use std::thread::JoinHandle;
 
-use windows::core::{s, w, BOOL, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE,
-    DWM_BLURBEHIND, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+    DWM_BLURBEHIND,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetMessageW, MSG, SW_SHOWNORMAL, WM_HOTKEY,
+    GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, MSG, SW_SHOWNORMAL, WM_HOTKEY,
 };
 
-const WCA_ACCENT_POLICY: u32 = 19;
-const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttributeData {
-    attribute: u32,
-    data: *mut c_void,
-    size: usize,
-}
-
-type SetWindowCompositionAttributeFn =
-    unsafe extern "system" fn(hwnd: HWND, data: *mut WindowCompositionAttributeData) -> BOOL;
-
-/// 打开 Acrylic。不把标题栏伸进客户区，否则系统会把最小化、最大化和关闭画进来。
-pub fn apply_acrylic(hwnd_bits: isize) -> bool {
+/// 打开圆角模糊。`inset_px` 是阴影留白，模糊只铺在里面的圆角卡片上。
+pub fn apply_acrylic(hwnd_bits: isize, inset_px: i32) -> bool {
     let hwnd = HWND(hwnd_bits as *mut c_void);
     unsafe {
-        let backdrop = DWMSBT_TRANSIENTWINDOW.0 as i32;
-        let backdrop_ok = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const i32 as *const c_void,
-            std::mem::size_of::<i32>() as u32,
-        )
-        .is_ok();
-        let corner = DWMWCP_ROUND.0 as i32;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const i32 as *const c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-        enable_per_pixel_alpha(hwnd);
-        if backdrop_ok {
-            return true;
-        }
-        apply_legacy_acrylic(hwnd)
+        clear_rectangular_frame(hwnd);
+        enable_rounded_blur(hwnd, inset_px)
     }
 }
 
-/// 窗口变高后重新打开逐像素透明。空的模糊区域表示整窗都走 alpha，而不是铺一块实心模糊。
-pub fn refresh_translucency(hwnd_bits: isize) {
+/// 窗口变高后按新的客户区重设圆角模糊，阴影留白不铺成矩形底。
+pub fn refresh_translucency(hwnd_bits: isize, inset_px: i32) {
     let hwnd = HWND(hwnd_bits as *mut c_void);
     unsafe {
+        clear_rectangular_frame(hwnd);
+        let _ = enable_rounded_blur(hwnd, inset_px);
+    }
+}
+
+/// 模糊区域跟卡片对齐。留白里只画阴影，不把四个角涂成实心底。
+pub fn round_blur_rect(
+    width: i32,
+    height: i32,
+    inset: i32,
+    diameter: i32,
+) -> Option<(i32, i32, i32, i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let inset = inset.max(0);
+    let left = inset;
+    let top = inset;
+    let right = width - inset;
+    let bottom = height - inset;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let span = (right - left).min(bottom - top);
+    let diameter = diameter.clamp(0, span);
+    Some((left, top, right, bottom, diameter))
+}
+
+/// 关掉矩形系统底和伸进客户区的边框，否则透明角会显示成实心灰。
+unsafe fn clear_rectangular_frame(hwnd: HWND) {
+    let corner = DWMWCP_DONOTROUND.0 as i32;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let border = DWMWA_COLOR_NONE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let backdrop = DWMSBT_NONE.0 as i32;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        &backdrop as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 0,
+    };
+    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+}
+
+/// 界面圆角是 25 逻辑像素，窗口区域用同样的直径，避免外框比内容更方。
+pub fn corner_diameter_px(dpi: u32) -> i32 {
+    let dpi = dpi.max(96);
+    50 * dpi as i32 / 96
+}
+
+/// 模糊只发生在和界面一样的圆角里。圆角外面的像素保持透明，桌面从四个角透出来。
+unsafe fn enable_rounded_blur(hwnd: HWND, inset_px: i32) -> bool {
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect).is_err() {
+        return false;
+    }
+    let width = rect.right;
+    let height = rect.bottom;
+    let Some((left, top, right, bottom, diameter)) = round_blur_rect(
+        width,
+        height,
+        inset_px,
+        corner_diameter_px(GetDpiForWindow(hwnd)),
+    ) else {
+        enable_per_pixel_alpha(hwnd);
+        return false;
+    };
+    let region = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
+    if region.is_invalid() {
+        enable_per_pixel_alpha(hwnd);
+        return false;
+    }
+    let blur = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+        fEnable: true.into(),
+        hRgnBlur: region,
+        fTransitionOnMaximized: false.into(),
+    };
+    let ok = DwmEnableBlurBehindWindow(hwnd, &blur).is_ok();
+    let _ = DeleteObject(region.into());
+    if !ok {
         enable_per_pixel_alpha(hwnd);
     }
+    ok
 }
 
 unsafe fn enable_per_pixel_alpha(hwnd: HWND) {
@@ -99,28 +160,6 @@ unsafe fn enable_per_pixel_alpha(hwnd: HWND) {
     };
     let _ = DwmEnableBlurBehindWindow(hwnd, &blur);
     let _ = DeleteObject(region.into());
-}
-
-unsafe fn apply_legacy_acrylic(hwnd: HWND) -> bool {
-    let Ok(module) = GetModuleHandleW(w!("user32.dll")) else {
-        return false;
-    };
-    let Some(symbol) = GetProcAddress(module, s!("SetWindowCompositionAttribute")) else {
-        return false;
-    };
-    let set_attribute: SetWindowCompositionAttributeFn = std::mem::transmute(symbol);
-    let mut policy = AccentPolicy {
-        accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-        accent_flags: 2,
-        gradient_color: 0xCC_1C_1C_1C,
-        animation_id: 0,
-    };
-    let mut data = WindowCompositionAttributeData {
-        attribute: WCA_ACCENT_POLICY,
-        data: &mut policy as *mut AccentPolicy as *mut c_void,
-        size: std::mem::size_of::<AccentPolicy>(),
-    };
-    set_attribute(hwnd, &mut data).as_bool()
 }
 
 pub fn system_uses_dark() -> bool {
@@ -260,7 +299,10 @@ fn expand_environment(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_shell_result, expand_environment, LaunchOutcome};
+    use super::{
+        classify_shell_result, corner_diameter_px, expand_environment, round_blur_rect,
+        LaunchOutcome,
+    };
 
     #[test]
     fn shell_success_is_above_32() {
@@ -284,6 +326,24 @@ mod tests {
         assert!(folded.starts_with('"'));
         assert!(folded.ends_with(r#"\system32\virtmgmt.msc""#));
         assert!(!folded.contains("%windir%"));
+    }
+
+    #[test]
+    fn corner_diameter_matches_the_25px_content_radius() {
+        assert_eq!(corner_diameter_px(96), 50);
+        assert_eq!(corner_diameter_px(144), 75);
+        assert_eq!(corner_diameter_px(192), 100);
+        assert_eq!(corner_diameter_px(0), 50);
+    }
+
+    #[test]
+    fn blur_region_stays_on_the_card_inside_the_shadow_pad() {
+        assert_eq!(
+            round_blur_rect(724, 116, 22, 50),
+            Some((22, 22, 702, 94, 50))
+        );
+        assert_eq!(round_blur_rect(680, 72, 0, 50), Some((0, 0, 680, 72, 50)));
+        assert_eq!(round_blur_rect(40, 40, 22, 50), None);
     }
 
     #[test]

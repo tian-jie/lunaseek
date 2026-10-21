@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lunaseek_core::{AppId, AppRecord, Snapshot};
-use lunaseek_ui::{MainWindow, ResultRow};
+mod custom_store;
+
+use lunaseek_core::{AppId, AppRecord, Snapshot, MAX_SEARCH_RESULTS};
+use lunaseek_ui::{CustomRow, CustomShelf, MainWindow, ResultRow};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
@@ -22,11 +24,42 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
 
     let ui = MainWindow::new()?;
+    let shelf = Rc::new(CustomShelf::new()?);
+    #[cfg(windows)]
+    {
+        // 18px 模糊加 4px 下移，留白必须盖住阴影，否则会被窗口边裁掉。
+        ui.set_shadow_pad(22.0);
+        shelf.set_shadow_pad(22.0);
+    }
+    shelf.set_dark(system_dark());
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let icons: IconMap = Arc::new(Mutex::new(HashMap::new()));
     let indexing = Arc::new(AtomicBool::new(true));
     let history = HashMap::new();
     let shown_hits = Rc::new(RefCell::new(Vec::<AppRecord>::new()));
+    let custom = Arc::new(Mutex::new(custom_store::load()));
+    {
+        let records = custom
+            .lock()
+            .unwrap_or_else(|poison| {
+                eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+                poison.into_inner()
+            })
+            .clone();
+        *snapshot.lock().unwrap_or_else(|poison| {
+            eprintln!("LunaSeek: 应用索引锁已损坏，正在恢复快照");
+            poison.into_inner()
+        }) = Snapshot {
+            records: records.clone(),
+        };
+        #[cfg(windows)]
+        {
+            *icons.lock().unwrap_or_else(|poison| {
+                eprintln!("LunaSeek: 应用图标锁已损坏，正在恢复");
+                poison.into_inner()
+            }) = load_app_icons(&records);
+        }
+    }
     ui.set_dark(system_dark());
     bind_query(
         &ui,
@@ -35,9 +68,25 @@ fn main() -> Result<(), slint::PlatformError> {
         indexing.clone(),
         history,
         shown_hits.clone(),
+        custom.clone(),
+        shelf.clone(),
     )?;
-    let catalog = start_catalog(ui.as_weak(), snapshot, icons, indexing)?;
-    bind_window(&ui, shown_hits, catalog.clone());
+    let catalog = start_catalog(
+        ui.as_weak(),
+        snapshot.clone(),
+        icons.clone(),
+        indexing,
+        custom.clone(),
+    )?;
+    bind_window(
+        &ui,
+        &shelf,
+        shown_hits,
+        catalog.clone(),
+        snapshot,
+        icons,
+        custom,
+    );
     let hotkey_ui = ui.as_weak();
     let _hotkey = start_hotkey(move || {
         let weak = hotkey_ui.clone();
@@ -122,6 +171,8 @@ fn bind_query(
     indexing: Arc<AtomicBool>,
     history: HashMap<AppId, lunaseek_core::HistoryScore>,
     shown_hits: Rc<RefCell<Vec<AppRecord>>>,
+    custom: Arc<Mutex<Vec<AppRecord>>>,
+    shelf: Rc<CustomShelf>,
 ) -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     let cache = RefCell::new(QueryCache::default());
@@ -143,6 +194,10 @@ fn bind_query(
                 eprintln!("LunaSeek: 应用图标锁已损坏，正在恢复缓存");
                 poison.into_inner()
             });
+            let custom_records = custom.lock().unwrap_or_else(|poison| {
+                eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+                poison.into_inner()
+            });
             apply_query(
                 &ui,
                 &snapshot,
@@ -150,12 +205,27 @@ fn bind_query(
                 indexing.load(Ordering::Relaxed),
                 &history,
                 &shown_hits,
+                &custom_records,
                 &text,
+                shelf.as_ref(),
                 &mut cache.borrow_mut(),
             );
         }
         #[cfg(target_os = "macos")]
-        icon_loader.request(&shown_hits.borrow());
+        {
+            let mut requested = shown_hits.borrow().clone();
+            requested.extend(
+                custom
+                    .lock()
+                    .unwrap_or_else(|poison| {
+                        eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+                        poison.into_inner()
+                    })
+                    .iter()
+                    .cloned(),
+            );
+            icon_loader.request(&requested);
+        }
     });
     Ok(())
 }
@@ -167,7 +237,9 @@ fn apply_query(
     indexing: bool,
     history: &HashMap<AppId, lunaseek_core::HistoryScore>,
     shown_hits: &RefCell<Vec<AppRecord>>,
+    custom: &[AppRecord],
     text: &str,
+    shelf: &CustomShelf,
     cache: &mut QueryCache,
 ) {
     if indexing && !text.trim().is_empty() && snapshot.records.is_empty() {
@@ -179,7 +251,9 @@ fn apply_query(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    let hits = cache.search.search(snapshot, history, text, 8, now);
+    let hits = cache
+        .search
+        .search(snapshot, history, text, MAX_SEARCH_RESULTS, now);
     let matched: Vec<AppRecord> = hits
         .iter()
         .filter_map(|hit| snapshot.records.iter().find(|record| record.id == hit.id))
@@ -193,7 +267,8 @@ fn apply_query(
         });
     }
     cache.images.retain(|id, cached| {
-        matched.iter().any(|record| record.id.0 == *id)
+        (matched.iter().any(|record| record.id.0 == *id)
+            || custom.iter().any(|record| record.id.0 == *id))
             && icons
                 .get(id)
                 .is_some_and(|pixels| Arc::ptr_eq(pixels, &cached.pixels))
@@ -209,11 +284,11 @@ fn apply_query(
                 can_open_folder: {
                     #[cfg(target_os = "macos")]
                     {
-                        !record.launch_file.is_empty()
+                        !reveal_target(record).is_empty()
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        can_reveal_app(&record.launch_file)
+                        can_reveal_app(reveal_target(record))
                     }
                 },
                 has_icon,
@@ -222,8 +297,53 @@ fn apply_query(
         })
         .collect();
     *shown_hits.borrow_mut() = matched;
+    let (viewport, _) = lunaseek_core::list_viewport(rows.len(), work_list_px(ui));
+    ui.set_list_viewport(viewport as f32);
+    if ui.get_custom_open() {
+        shelf.set_shelf_height(shelf_outer_height(ui, f64::from(viewport)));
+    }
     ui.set_results(ModelRc::from(Rc::new(VecModel::from(rows))));
+    let apps = ModelRc::from(Rc::new(VecModel::from(custom_rows(custom, icons, cache))));
+    shelf.set_custom_apps(apps);
     ui.set_selected(0);
+}
+
+fn custom_rows(
+    records: &[AppRecord],
+    icons: &HashMap<String, Arc<IconPixels>>,
+    cache: &mut QueryCache,
+) -> Vec<CustomRow> {
+    records
+        .iter()
+        .map(|record| {
+            let (has_icon, icon) = row_icon(icons, &mut cache.images, &record.id.0);
+            CustomRow {
+                title: record.title.clone().into(),
+                has_icon,
+                icon,
+            }
+        })
+        .collect()
+}
+
+fn work_list_px(ui: &MainWindow) -> u32 {
+    let notice = if ui.get_notice().is_empty() { 0 } else { 24 };
+    let shadow = f64::from(ui.get_shadow_pad()) * 2.0;
+    let available = ui
+        .window()
+        .with_winit_window(|window| {
+            let Some(monitor) = window
+                .current_monitor()
+                .or_else(|| window.primary_monitor())
+            else {
+                return 16 * 56;
+            };
+            let scale = window.scale_factor().max(0.1);
+            let logical = monitor.size().height as f64 / scale;
+            (logical * 0.78 - 16.0 - 72.0 - shadow).max(56.0) as u32
+        })
+        .unwrap_or(16 * 56);
+    available.saturating_sub(notice).max(56)
 }
 
 fn row_icon(
@@ -264,6 +384,7 @@ fn start_catalog(
     snapshot: Arc<Mutex<Snapshot>>,
     icons: IconMap,
     indexing: Arc<AtomicBool>,
+    custom: Arc<Mutex<Vec<AppRecord>>>,
 ) -> Result<CatalogRefresh, slint::PlatformError> {
     #[cfg(target_os = "macos")]
     let (handle, requests) = lunaseek_platform_macos::catalog_requests();
@@ -277,6 +398,12 @@ fn start_catalog(
             #[cfg(target_os = "macos")]
             let error_indexing = indexing.clone();
             let publish = move |records: Vec<AppRecord>| {
+                let custom_records = custom.lock().unwrap_or_else(|poison| {
+                    eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+                    poison.into_inner()
+                });
+                let records = lunaseek_core::merge_installed(records, &custom_records);
+                drop(custom_records);
                 #[cfg(target_os = "macos")]
                 let ids: std::collections::HashSet<_> =
                     records.iter().map(|record| record.id.0.clone()).collect();
@@ -358,11 +485,11 @@ fn refresh_current_query(weak: &slint::Weak<MainWindow>) {
         return;
     };
     let query = ui.get_query();
+    let selected = ui.get_selected();
+    ui.invoke_query_changed(query.clone());
     if query.is_empty() {
         return;
     }
-    let selected = ui.get_selected();
-    ui.invoke_query_changed(query);
     let len = ui.get_results().row_count() as i32;
     if len > 0 {
         ui.set_selected(selected.clamp(0, len - 1));
@@ -384,6 +511,94 @@ fn can_reveal_app(path: &str) -> bool {
     path.is_file() || (cfg!(target_os = "macos") && path.is_dir())
 }
 
+fn reveal_target(record: &AppRecord) -> &str {
+    if record.id.0.starts_with("custom:") && std::path::Path::new(&record.subtitle).exists() {
+        return &record.subtitle;
+    }
+    &record.launch_file
+}
+
+fn remember_custom(
+    snapshot: &Mutex<Snapshot>,
+    custom: &Mutex<Vec<AppRecord>>,
+    record: AppRecord,
+) -> bool {
+    let mut list = custom.lock().unwrap_or_else(|poison| {
+        eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+        poison.into_inner()
+    });
+    if list.iter().any(|existing| existing.id == record.id) {
+        return false;
+    }
+    list.push(record);
+    custom_store::save(&list);
+    let records = list.clone();
+    drop(list);
+    rebuild_custom_snapshot(snapshot, &records);
+    true
+}
+
+fn forget_custom(snapshot: &Mutex<Snapshot>, custom: &Mutex<Vec<AppRecord>>, index: usize) -> bool {
+    let mut list = custom.lock().unwrap_or_else(|poison| {
+        eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+        poison.into_inner()
+    });
+    if index >= list.len() {
+        return false;
+    }
+    list.remove(index);
+    custom_store::save(&list);
+    let records = list.clone();
+    drop(list);
+    rebuild_custom_snapshot(snapshot, &records);
+    true
+}
+
+fn accept_dropped(
+    ui: &MainWindow,
+    snapshot: &Mutex<Snapshot>,
+    custom: &Mutex<Vec<AppRecord>>,
+    icons: &IconMap,
+    path: &std::path::Path,
+) {
+    let Some(record) = custom_store::inspect(path) else {
+        ui.invoke_query_changed(ui.get_query());
+        ui.set_notice("无法添加".into());
+        return;
+    };
+    if !remember_custom(snapshot, custom, record.clone()) {
+        ui.invoke_query_changed(ui.get_query());
+        ui.set_notice("已经添加过".into());
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let loaded = load_app_icons(std::slice::from_ref(&record));
+        icons
+            .lock()
+            .unwrap_or_else(|poison| {
+                eprintln!("LunaSeek: 应用图标锁已损坏，正在恢复");
+                poison.into_inner()
+            })
+            .extend(loaded);
+    }
+    #[cfg(not(windows))]
+    let _ = icons;
+    ui.set_notice(String::new().into());
+    ui.invoke_query_changed(ui.get_query());
+}
+
+fn rebuild_custom_snapshot(snapshot: &Mutex<Snapshot>, custom: &[AppRecord]) {
+    let mut current = snapshot.lock().unwrap_or_else(|poison| {
+        eprintln!("LunaSeek: 应用索引锁已损坏，正在恢复快照");
+        poison.into_inner()
+    });
+    current
+        .records
+        .retain(|record| !record.id.0.starts_with("custom:"));
+    current.records.extend(custom.iter().cloned());
+}
+
 #[cfg(windows)]
 fn load_app_icons(records: &[AppRecord]) -> HashMap<String, Arc<IconPixels>> {
     lunaseek_platform_windows::load_icons(records)
@@ -401,7 +616,15 @@ fn load_app_icons(records: &[AppRecord]) -> HashMap<String, Arc<IconPixels>> {
         .collect()
 }
 
-fn bind_window(ui: &MainWindow, shown_hits: Rc<RefCell<Vec<AppRecord>>>, catalog: CatalogRefresh) {
+fn bind_window(
+    ui: &MainWindow,
+    shelf: &Rc<CustomShelf>,
+    shown_hits: Rc<RefCell<Vec<AppRecord>>>,
+    catalog: CatalogRefresh,
+    snapshot: Arc<Mutex<Snapshot>>,
+    icons: IconMap,
+    custom: Arc<Mutex<Vec<AppRecord>>>,
+) {
     let dismiss_ui = ui.as_weak();
     ui.on_dismiss(move || {
         if let Some(ui) = dismiss_ui.upgrade() {
@@ -422,6 +645,7 @@ fn bind_window(ui: &MainWindow, shown_hits: Rc<RefCell<Vec<AppRecord>>>, catalog
         open_selected(&ui, &record, elevated, &activate_catalog);
     });
     let folder_ui = ui.as_weak();
+    let folder_catalog = catalog.clone();
     ui.on_open_folder(move |index| {
         let Some(ui) = folder_ui.upgrade() else {
             return;
@@ -430,11 +654,88 @@ fn bind_window(ui: &MainWindow, shown_hits: Rc<RefCell<Vec<AppRecord>>>, catalog
         let Some(record) = record else {
             return;
         };
-        if !can_reveal_app(&record.launch_file) {
+        let target = reveal_target(&record);
+        if !can_reveal_app(target) {
             ui.set_notice("无法打开所在文件夹".into());
             return;
         }
-        reveal_folder(&ui, &record.launch_file, &catalog);
+        reveal_folder(&ui, target, &folder_catalog);
+    });
+    let generation = Rc::new(Cell::new(0u64));
+    let main_focused = Rc::new(Cell::new(false));
+    let shelf_focused = Rc::new(Cell::new(false));
+    let file_hover = Rc::new(Cell::new(false));
+    let toggle_ui = ui.as_weak();
+    let toggle_shelf = shelf.clone();
+    let toggle_generation = generation.clone();
+    let toggle_shelf_focused = shelf_focused.clone();
+    ui.on_custom_toggled(move |open| {
+        let Some(ui) = toggle_ui.upgrade() else {
+            return;
+        };
+        toggle_generation.set(toggle_generation.get().wrapping_add(1));
+        if open {
+            toggle_shelf_focused.set(true);
+            show_shelf(&ui, &toggle_shelf);
+        } else {
+            toggle_shelf_focused.set(false);
+            let _ = toggle_shelf.hide();
+        }
+    });
+    let hide_shelf = shelf.clone();
+    let hide_shelf_focused = shelf_focused.clone();
+    ui.on_hide_shelf(move || {
+        hide_shelf_focused.set(false);
+        let _ = hide_shelf.hide();
+    });
+    let custom_activate_ui = ui.as_weak();
+    let custom_activate = custom.clone();
+    let custom_activate_catalog = catalog.clone();
+    let activate_shelf = shelf.clone();
+    activate_shelf.on_activate_custom(move |index| {
+        let Some(ui) = custom_activate_ui.upgrade() else {
+            return;
+        };
+        let record = custom_activate
+            .lock()
+            .unwrap_or_else(|poison| {
+                eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+                poison.into_inner()
+            })
+            .get(index as usize)
+            .cloned();
+        let Some(record) = record else {
+            return;
+        };
+        open_selected(&ui, &record, false, &custom_activate_catalog);
+    });
+    let remove_ui = ui.as_weak();
+    let remove_custom = custom.clone();
+    let remove_snapshot = snapshot.clone();
+    let remove_shelf = shelf.clone();
+    remove_shelf.on_remove_custom(move |index| {
+        let Some(ui) = remove_ui.upgrade() else {
+            return;
+        };
+        if !forget_custom(&remove_snapshot, &remove_custom, index as usize) {
+            return;
+        }
+        let query = ui.get_query();
+        ui.invoke_query_changed(query);
+    });
+    let dismiss_shelf_ui = ui.as_weak();
+    let dismiss_shelf = shelf.clone();
+    let dismiss_hide = shelf.clone();
+    let dismiss_generation = generation.clone();
+    let dismiss_shelf_focused = shelf_focused.clone();
+    dismiss_shelf.on_dismiss(move || {
+        dismiss_generation.set(dismiss_generation.get().wrapping_add(1));
+        dismiss_shelf_focused.set(false);
+        let _ = dismiss_hide.hide();
+        if let Some(ui) = dismiss_shelf_ui.upgrade() {
+            ui.set_custom_open(false);
+            focus_launcher(&ui);
+        }
     });
     let close_ui = ui.as_weak();
     ui.window().on_close_requested(move || {
@@ -444,11 +745,13 @@ fn bind_window(ui: &MainWindow, shown_hits: Rc<RefCell<Vec<AppRecord>>>, catalog
         slint::CloseRequestResponse::KeepWindowShown
     });
 
-    let generation = Rc::new(Cell::new(0u64));
     let accepted_focus = Rc::new(Cell::new(false));
     let watch_ui = ui.as_weak();
     let generation_for_event = generation.clone();
+    let main_focused_for_event = main_focused.clone();
+    let shelf_focused_for_event = shelf_focused.clone();
     let accepted_focus_for_event = accepted_focus.clone();
+    let file_hover_for_event = file_hover.clone();
     ui.window().on_winit_window_event(move |_, event| {
         use slint::winit_030::winit::event::WindowEvent;
         let Some(ui) = watch_ui.upgrade() else {
@@ -457,33 +760,173 @@ fn bind_window(ui: &MainWindow, shown_hits: Rc<RefCell<Vec<AppRecord>>>, catalog
         match event {
             WindowEvent::Focused(true) => {
                 accepted_focus_for_event.set(true);
+                main_focused_for_event.set(true);
                 generation_for_event.set(generation_for_event.get().wrapping_add(1));
                 ui.invoke_focus_query();
             }
             WindowEvent::Focused(false) if !accepted_focus_for_event.get() => {}
-            WindowEvent::Resized(_) => {
-                refresh_window_translucency(&ui);
+            WindowEvent::HoveredFile(_) => {
+                file_hover_for_event.set(true);
+                generation_for_event.set(generation_for_event.get().wrapping_add(1));
+            }
+            WindowEvent::HoveredFileCancelled => {
+                file_hover_for_event.set(false);
             }
             WindowEvent::Focused(false) => {
-                let ticket = generation_for_event.get().wrapping_add(1);
-                generation_for_event.set(ticket);
-                let weak = ui.as_weak();
-                let generation = generation_for_event.clone();
-                slint::Timer::single_shot(Duration::from_millis(120), move || {
-                    if generation.get() != ticket {
-                        return;
-                    }
-                    if foreground_is_ime() {
-                        return;
-                    }
-                    if let Some(ui) = weak.upgrade() {
-                        hide_launcher(&ui);
-                    }
-                });
+                main_focused_for_event.set(false);
+                schedule_launcher_hide(
+                    &ui,
+                    &generation_for_event,
+                    &main_focused_for_event,
+                    &shelf_focused_for_event,
+                    &file_hover_for_event,
+                );
+            }
+            WindowEvent::Resized(_) => {
+                refresh_window_translucency(&ui);
             }
             _ => {}
         }
         slint::winit_030::EventResult::Propagate
+    });
+
+    let shelf_for_event = shelf.clone();
+    let shelf_watch = ui.as_weak();
+    let shelf_generation = generation.clone();
+    let shelf_main_focused = main_focused.clone();
+    let shelf_self_focused = shelf_focused.clone();
+    let shelf_hover = file_hover.clone();
+    let drop_snapshot = snapshot.clone();
+    let drop_custom = custom.clone();
+    let drop_icons = icons;
+    shelf.window().on_winit_window_event(move |_, event| {
+        use slint::winit_030::winit::event::WindowEvent;
+        let Some(ui) = shelf_watch.upgrade() else {
+            return slint::winit_030::EventResult::Propagate;
+        };
+        match event {
+            WindowEvent::Focused(true) => {
+                shelf_self_focused.set(true);
+                shelf_generation.set(shelf_generation.get().wrapping_add(1));
+            }
+            WindowEvent::Focused(false) => {
+                shelf_self_focused.set(false);
+                schedule_launcher_hide(
+                    &ui,
+                    &shelf_generation,
+                    &shelf_main_focused,
+                    &shelf_self_focused,
+                    &shelf_hover,
+                );
+            }
+            WindowEvent::HoveredFile(_) => {
+                shelf_hover.set(true);
+                shelf_generation.set(shelf_generation.get().wrapping_add(1));
+                shelf_for_event.set_drop_active(true);
+            }
+            WindowEvent::HoveredFileCancelled => {
+                shelf_hover.set(false);
+                shelf_for_event.set_drop_active(false);
+            }
+            WindowEvent::DroppedFile(path) => {
+                shelf_hover.set(false);
+                shelf_generation.set(shelf_generation.get().wrapping_add(1));
+                shelf_for_event.set_drop_active(false);
+                accept_dropped(&ui, &drop_snapshot, &drop_custom, &drop_icons, path);
+            }
+            WindowEvent::Resized(_) => {
+                refresh_shelf_translucency(&shelf_for_event);
+            }
+            _ => {}
+        }
+        slint::winit_030::EventResult::Propagate
+    });
+    let shelf_close = shelf.clone();
+    let shelf_close_ui = ui.as_weak();
+    shelf.window().on_close_requested(move || {
+        let _ = shelf_close.hide();
+        if let Some(ui) = shelf_close_ui.upgrade() {
+            ui.set_custom_open(false);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+}
+
+fn shelf_outer_height(ui: &MainWindow, viewport: f64) -> f32 {
+    let notice = if ui.get_notice().is_empty() {
+        0.0
+    } else {
+        24.0
+    };
+    let pad = f64::from(ui.get_shadow_pad());
+    ((72.0 + viewport + notice + pad * 2.0).max(220.0 + pad * 2.0)) as f32
+}
+
+fn show_shelf(ui: &MainWindow, shelf: &CustomShelf) {
+    shelf.set_shelf_height(shelf_outer_height(ui, f64::from(ui.get_list_viewport())));
+    shelf.set_dark(ui.get_dark());
+    shelf.set_acrylic(ui.get_acrylic());
+    if let Err(error) = shelf.show() {
+        eprintln!("LunaSeek: 无法显示自定义程序窗口：{error}");
+        ui.set_custom_open(false);
+        return;
+    }
+    position_shelf(ui, shelf);
+    refresh_shelf_translucency(shelf);
+    shelf.invoke_focus_shelf();
+}
+
+fn position_shelf(ui: &MainWindow, shelf: &CustomShelf) {
+    let shadow_pad = ui.get_shadow_pad();
+    ui.window().with_winit_window(|main| {
+        shelf.window().with_winit_window(|popup| {
+            use slint::winit_030::winit::dpi::PhysicalPosition;
+            let Ok(pos) = main.outer_position() else {
+                return;
+            };
+            let main_size = main.outer_size();
+            let popup_size = popup.outer_size();
+            let gap = (8.0 * main.scale_factor()) as i32;
+            let pad = (f64::from(shadow_pad) * main.scale_factor()).round() as i32;
+            let mut x = pos.x + main_size.width as i32 + gap - pad * 2;
+            if let Some(monitor) = main.current_monitor().or_else(|| main.primary_monitor()) {
+                let right = monitor.position().x + monitor.size().width as i32;
+                if x + popup_size.width as i32 > right {
+                    x = pos.x - gap - popup_size.width as i32 + pad * 2;
+                }
+            }
+            popup.set_outer_position(PhysicalPosition::new(x, pos.y));
+        });
+    });
+}
+
+fn schedule_launcher_hide(
+    ui: &MainWindow,
+    generation: &Rc<Cell<u64>>,
+    main_focused: &Rc<Cell<bool>>,
+    shelf_focused: &Rc<Cell<bool>>,
+    hovering: &Rc<Cell<bool>>,
+) {
+    let ticket = generation.get().wrapping_add(1);
+    generation.set(ticket);
+    let weak = ui.as_weak();
+    let generation = generation.clone();
+    let main_focused = main_focused.clone();
+    let shelf_focused = shelf_focused.clone();
+    let hovering = hovering.clone();
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        if generation.get() != ticket || hovering.get() {
+            return;
+        }
+        if main_focused.get() || shelf_focused.get() {
+            return;
+        }
+        if foreground_is_ime() {
+            return;
+        }
+        if let Some(ui) = weak.upgrade() {
+            hide_launcher(&ui);
+        }
     });
 }
 
@@ -540,22 +983,68 @@ fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
 
 #[cfg(target_os = "macos")]
 fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
-    if elevated || !args.is_empty() {
-        eprintln!("LunaSeek: macOS 应用不支持管理员模式或额外启动参数");
+    if elevated {
+        eprintln!("LunaSeek: macOS 应用不支持管理员模式");
         return LaunchReport::Failed;
     }
-    match lunaseek_platform_macos::launch_application(file) {
-        Ok(()) => LaunchReport::Started,
-        Err(error) => {
-            eprintln!("LunaSeek: 无法启动应用 {file}：{error}");
-            LaunchReport::Failed
+    let path = std::path::Path::new(file);
+    let bundle = path.is_dir()
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if bundle {
+        if !args.is_empty() {
+            eprintln!("LunaSeek: macOS 应用包不支持额外启动参数");
+            return LaunchReport::Failed;
         }
+        match lunaseek_platform_macos::launch_application(file) {
+            Ok(()) => LaunchReport::Started,
+            Err(error) => {
+                eprintln!("LunaSeek: 无法启动应用 {file}：{error}");
+                LaunchReport::Failed
+            }
+        }
+    } else {
+        spawn_detached(file, args)
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn launch_app(_file: &str, _args: &str, _elevated: bool) -> LaunchReport {
-    LaunchReport::Failed
+#[cfg(target_os = "linux")]
+fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
+    if elevated {
+        eprintln!("LunaSeek: Linux 应用不支持管理员模式");
+        return LaunchReport::Failed;
+    }
+    let argv = lunaseek_core::split_command_args(args);
+    if lunaseek_platform_linux::launch(file, &argv) {
+        LaunchReport::Started
+    } else {
+        LaunchReport::Failed
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_detached(file: &str, args: &str) -> LaunchReport {
+    let argv = lunaseek_core::split_command_args(args);
+    match std::process::Command::new(file)
+        .args(&argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            LaunchReport::Started
+        }
+        Err(error) => {
+            eprintln!("LunaSeek: 无法启动 {file}：{error}");
+            LaunchReport::Failed
+        }
+    }
 }
 
 fn reveal_folder(ui: &MainWindow, path: &str, catalog: &CatalogRefresh) {
@@ -599,12 +1088,14 @@ fn reveal_path(path: &str) -> bool {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn reveal_path(_path: &str) -> bool {
-    false
+#[cfg(target_os = "linux")]
+fn reveal_path(path: &str) -> bool {
+    lunaseek_platform_linux::reveal_in_folder(path)
 }
 
 fn hide_launcher(ui: &MainWindow) {
+    ui.set_custom_open(false);
+    ui.invoke_hide_shelf();
     ui.set_notice(String::new().into());
     ui.set_query(String::new().into());
     ui.set_results(ModelRc::from(Rc::new(VecModel::from(
@@ -680,7 +1171,40 @@ fn hide_system_buttons(window: &slint::winit_030::winit::window::Window) {
 }
 
 #[cfg(windows)]
+fn blur_inset(window: &slint::winit_030::winit::window::Window, pad: f32) -> i32 {
+    (f64::from(pad) * window.scale_factor()).round() as i32
+}
+
+#[cfg(windows)]
+fn refresh_shelf_translucency(shelf: &CustomShelf) {
+    let pad = shelf.get_shadow_pad();
+    let acrylic = shelf
+        .window()
+        .with_winit_window(|window| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            hide_system_buttons(window);
+            window.set_transparent(true);
+            let Ok(handle) = window.window_handle() else {
+                return false;
+            };
+            let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+                return false;
+            };
+            let inset = blur_inset(window, pad);
+            lunaseek_platform_windows::apply_acrylic(win32.hwnd.get() as isize, inset)
+        })
+        .unwrap_or(false);
+    shelf.set_acrylic(acrylic);
+}
+
+#[cfg(not(windows))]
+fn refresh_shelf_translucency(shelf: &CustomShelf) {
+    let _ = shelf;
+}
+
+#[cfg(windows)]
 fn refresh_window_translucency(ui: &MainWindow) {
+    let pad = ui.get_shadow_pad();
     ui.window().with_winit_window(|window| {
         hide_system_buttons(window);
         window.set_transparent(true);
@@ -691,7 +1215,10 @@ fn refresh_window_translucency(ui: &MainWindow) {
         let RawWindowHandle::Win32(win32) = handle.as_raw() else {
             return;
         };
-        lunaseek_platform_windows::refresh_translucency(win32.hwnd.get() as isize);
+        lunaseek_platform_windows::refresh_translucency(
+            win32.hwnd.get() as isize,
+            blur_inset(window, pad),
+        );
     });
 }
 
@@ -714,6 +1241,7 @@ fn refresh_window_translucency(_ui: &MainWindow) {}
 
 #[cfg(windows)]
 fn apply_native_effects(ui: &MainWindow) -> bool {
+    let pad = ui.get_shadow_pad();
     ui.window()
         .with_winit_window(|window| {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -724,7 +1252,10 @@ fn apply_native_effects(ui: &MainWindow) -> bool {
                 return false;
             };
             hide_system_buttons(window);
-            lunaseek_platform_windows::apply_acrylic(win32.hwnd.get() as isize)
+            lunaseek_platform_windows::apply_acrylic(
+                win32.hwnd.get() as isize,
+                blur_inset(window, pad),
+            )
         })
         .unwrap_or(false)
 }
@@ -820,6 +1351,8 @@ pub(crate) fn verify_live_index_updates(ui: &MainWindow) -> std::thread::JoinHan
         indexing.clone(),
         HashMap::new(),
         Rc::new(RefCell::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+        Rc::new(CustomShelf::new().unwrap()),
     )
     .unwrap();
     ui.set_query("CatalogFixture".into());

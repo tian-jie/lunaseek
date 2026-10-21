@@ -11,6 +11,55 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
+/// 把用户拖入的 `.exe` 或指向可执行文件的 `.lnk` 变成一条自定义程序。
+pub fn custom_app(path: &Path) -> Option<AppRecord> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("lnk") {
+        return shortcut_custom_app(path);
+    }
+    lunaseek_core::accept_path(lunaseek_core::HostOs::Windows, path)
+        .ok()
+        .map(lunaseek_core::CustomEntry::into_record)
+}
+
+fn shortcut_custom_app(path: &Path) -> Option<AppRecord> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let resolved = resolve_shortcut(path)?;
+    let target = Path::new(&resolved.file);
+    if !target.is_file() || !lunaseek_core::is_pe(&read_prefix(target)?) {
+        return None;
+    }
+    let subtitle = path.to_string_lossy().into_owned();
+    let title = path.file_stem()?.to_string_lossy().into_owned();
+    let executable = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(
+        lunaseek_core::CustomEntry {
+            id: lunaseek_core::custom_id(lunaseek_core::HostOs::Windows, &subtitle),
+            title,
+            executable_name: executable,
+            subtitle: subtitle.clone(),
+            launch_file: subtitle,
+            launch_args: String::new(),
+            can_elevate: true,
+        }
+        .into_record(),
+    )
+}
+
+fn read_prefix(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; 4096];
+    let read = file.read(&mut buffer).ok()?;
+    buffer.truncate(read);
+    Some(buffer)
+}
+
 /// 扫描开始菜单快捷方式和当前用户的打包应用。
 pub fn scan_installed_apps() -> Vec<AppRecord> {
     unsafe {
@@ -112,8 +161,7 @@ fn resolve_shortcut(path: &Path) -> Option<Resolved> {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        let link: IShellLinkW =
-            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
         persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
         let mut buffer = vec![0u16; 1024];
@@ -157,9 +205,7 @@ fn packaged_apps() -> Vec<AppRecord> {
     records
 }
 
-fn packaged_record(
-    entry: &windows::ApplicationModel::Core::AppListEntry,
-) -> Option<AppRecord> {
+fn packaged_record(entry: &windows::ApplicationModel::Core::AppListEntry) -> Option<AppRecord> {
     let title = entry.DisplayInfo().ok()?.DisplayName().ok()?.to_string();
     if title.is_empty() || should_skip_name(&title) {
         return None;
@@ -182,7 +228,9 @@ fn packaged_record(
 fn should_skip_name(name: &str) -> bool {
     let folded = name.to_lowercase();
     const PREFIXES: &[&str] = &["卸载", "uninstall"];
-    PREFIXES.iter().any(|prefix| folded.starts_with(&prefix.to_lowercase()))
+    PREFIXES
+        .iter()
+        .any(|prefix| folded.starts_with(&prefix.to_lowercase()))
 }
 
 fn should_skip_target(file: &str) -> bool {
@@ -206,7 +254,10 @@ fn should_skip_target(file: &str) -> bool {
 }
 
 fn string_from_wide(buffer: &[u16]) -> String {
-    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+    let end = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..end]).trim().to_string()
 }
 
@@ -224,11 +275,7 @@ mod tests {
     #[test]
     fn scans_this_machine() {
         let apps = super::scan_installed_apps();
-        assert!(
-            apps.len() > 5,
-            "索引结果太少: {}",
-            apps.len()
-        );
+        assert!(apps.len() > 5, "索引结果太少: {}", apps.len());
         assert!(apps.iter().any(|app| app.id.0.starts_with("win32:")));
     }
 
@@ -238,5 +285,72 @@ mod tests {
         assert!(should_skip_target(r"C:\App\Help.chm"));
         assert!(!should_skip_target(r"C:\App\Help.exe"));
         assert!(!should_skip_target(r"C:\Windows\notepad.exe"));
+    }
+
+    #[test]
+    fn custom_app_accepts_pe_and_shortcuts_to_executables() {
+        let root = std::env::temp_dir().join(format!(
+            "lunaseek-lnk-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut pe = vec![0u8; 0x80];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3C] = 0x40;
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let exe = root.join("Portable.exe");
+        std::fs::write(&exe, pe).unwrap();
+        let record = super::custom_app(&exe).expect("pe executable");
+        assert_eq!(record.title, "Portable");
+        assert!(record.can_elevate);
+        assert!(record.id.0.starts_with("custom:"));
+
+        let text = root.join("readme.txt");
+        std::fs::write(&text, b"notes").unwrap();
+        assert!(super::custom_app(&text).is_none());
+
+        let notepad = std::path::PathBuf::from(r"C:\Windows\System32\notepad.exe");
+        if notepad.is_file() {
+            let link = root.join("Notepad Link.lnk");
+            write_shortcut(&link, &notepad);
+            let record = super::custom_app(&link).expect("shortcut");
+            assert_eq!(record.title, "Notepad Link");
+            assert!(record.can_elevate);
+            assert_eq!(record.launch_file, link.to_string_lossy());
+            assert!(record.subtitle.contains("Notepad Link.lnk"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_shortcut(link_path: &std::path::Path, target: &std::path::Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        fn wide(path: &std::path::Path) -> Vec<u16> {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+            let persist: IPersistFile = link.cast().unwrap();
+            persist
+                .Save(PCWSTR(wide(link_path).as_ptr()), true)
+                .unwrap();
+        }
     }
 }

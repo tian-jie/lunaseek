@@ -924,10 +924,19 @@ fn schedule_launcher_hide(
         if foreground_is_ime() {
             return;
         }
-        if let Some(ui) = weak.upgrade() {
-            hide_launcher(&ui);
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        // 扩展窗口开着时要去资源管理器拖文件，失焦不能把两个窗口收掉。
+        if !hide_launcher_when_unfocused(ui.get_custom_open()) {
+            return;
         }
+        hide_launcher(&ui);
     });
+}
+
+fn hide_launcher_when_unfocused(custom_open: bool) -> bool {
+    !custom_open
 }
 
 fn open_selected(ui: &MainWindow, record: &AppRecord, elevated: bool, catalog: &CatalogRefresh) {
@@ -1479,4 +1488,15 @@ fn verify_loaded_icon(weak: slint::Weak<MainWindow>, attempt: u16) {
     }
     assert_eq!(ui.get_query(), "Terminal");
     slint::quit_event_loop().unwrap();
+}
+
+#[cfg(test)]
+mod focus_hide_tests {
+    use super::hide_launcher_when_unfocused;
+
+    #[test]
+    fn open_custom_window_stays_up_when_another_app_is_clicked() {
+        assert!(!hide_launcher_when_unfocused(true));
+        assert!(hide_launcher_when_unfocused(false));
+    }
 }

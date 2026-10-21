@@ -375,6 +375,7 @@ export component CustomShelf inherits Window {
     in-out property <length> shadow-pad: 0px;
     callback activate-custom(int);
     callback remove-custom(int);
+    callback browse();
     callback dismiss();
     callback focus-shelf();
 
@@ -426,20 +427,20 @@ export component CustomShelf inherits Window {
             }
 
             if custom-apps.length == 0 : Text {
-                text: "把程序拖到这里";
+                text: "拖到这里，或点下面的加号";
                 color: muted-color;
                 font-size: 15px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 width: 100%;
-                height: 100%;
+                height: parent.height - 76px;
             }
 
             shelf-flick := Flickable {
                 x: 8px;
                 y: 8px;
                 width: parent.width - 16px;
-                height: parent.height - 16px;
+                height: parent.height - 76px;
                 content-height: custom-apps.length * 48px;
                 interactive: self.content-height > self.height;
 
@@ -504,6 +505,80 @@ export component CustomShelf inherits Window {
                                 root.remove-custom(index);
                             }
                         }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 12px;
+                y: parent.height - 60px;
+                width: parent.width - 24px;
+                height: 48px;
+                border-radius: 8px;
+                background: browse-hit.has-hover ? (root.dark ? #ffffff14 : #0000000c) : transparent;
+
+                for i in 24 : Rectangle {
+                    x: 6px + i * 10px;
+                    y: 1px;
+                    width: 6px;
+                    height: 1.5px;
+                    border-radius: 1px;
+                    background: muted-color;
+                    visible: 6px + i * 10px + 6px < parent.width - 6px;
+                }
+
+                for i in 24 : Rectangle {
+                    x: 6px + i * 10px;
+                    y: parent.height - 2.5px;
+                    width: 6px;
+                    height: 1.5px;
+                    border-radius: 1px;
+                    background: muted-color;
+                    visible: 6px + i * 10px + 6px < parent.width - 6px;
+                }
+
+                for i in 5 : Rectangle {
+                    x: 1px;
+                    y: 6px + i * 10px;
+                    width: 1.5px;
+                    height: 6px;
+                    border-radius: 1px;
+                    background: muted-color;
+                    visible: 6px + i * 10px + 6px < parent.height - 6px;
+                }
+
+                for i in 5 : Rectangle {
+                    x: parent.width - 2.5px;
+                    y: 6px + i * 10px;
+                    width: 1.5px;
+                    height: 6px;
+                    border-radius: 1px;
+                    background: muted-color;
+                    visible: 6px + i * 10px + 6px < parent.height - 6px;
+                }
+
+                Rectangle {
+                    width: 14px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: muted-color;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Rectangle {
+                    width: 2px;
+                    height: 14px;
+                    border-radius: 1px;
+                    background: muted-color;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                browse-hit := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.browse();
                     }
                 }
             }

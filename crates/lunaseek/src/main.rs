@@ -554,6 +554,34 @@ fn forget_custom(snapshot: &Mutex<Snapshot>, custom: &Mutex<Vec<AppRecord>>, ind
     true
 }
 
+#[cfg(windows)]
+fn pick_program_file(shelf: &CustomShelf) -> Option<std::path::PathBuf> {
+    let owner = shelf
+        .window()
+        .with_winit_window(|window| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let Ok(handle) = window.window_handle() else {
+                return 0;
+            };
+            let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+                return 0;
+            };
+            win32.hwnd.get() as isize
+        })
+        .unwrap_or(0);
+    lunaseek_platform_windows::pick_executable(owner)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_program_file(_shelf: &CustomShelf) -> Option<std::path::PathBuf> {
+    lunaseek_platform_macos::pick_executable()
+}
+
+#[cfg(target_os = "linux")]
+fn pick_program_file(_shelf: &CustomShelf) -> Option<std::path::PathBuf> {
+    lunaseek_platform_linux::pick_executable()
+}
+
 fn accept_dropped(
     ui: &MainWindow,
     snapshot: &Mutex<Snapshot>,
@@ -722,6 +750,26 @@ fn bind_window(
         }
         let query = ui.get_query();
         ui.invoke_query_changed(query);
+    });
+    let browse_ui = ui.as_weak();
+    let browse_shelf = shelf.clone();
+    let browse_snapshot = snapshot.clone();
+    let browse_custom = custom.clone();
+    let browse_icons = icons.clone();
+    shelf.on_browse(move || {
+        let Some(ui) = browse_ui.upgrade() else {
+            return;
+        };
+        let Some(path) = pick_program_file(&browse_shelf) else {
+            return;
+        };
+        accept_dropped(
+            &ui,
+            &browse_snapshot,
+            &browse_custom,
+            &browse_icons,
+            &path,
+        );
     });
     let dismiss_shelf_ui = ui.as_weak();
     let dismiss_shelf = shelf.clone();
@@ -1111,6 +1159,7 @@ fn hide_launcher(ui: &MainWindow) {
         Vec::<ResultRow>::new(),
     ))));
     ui.set_selected(0);
+    ui.set_list_viewport(0.0);
     let _ = ui.hide();
 }
 
@@ -1123,6 +1172,7 @@ fn toggle(ui: &MainWindow, catalog: &CatalogRefresh) {
 }
 
 fn show_launcher(ui: &MainWindow, catalog: &CatalogRefresh) -> bool {
+    ui.set_list_viewport(0.0);
     if let Err(error) = ui.show() {
         eprintln!("LunaSeek: 无法显示搜索窗口：{error}");
         return false;
@@ -1492,11 +1542,37 @@ fn verify_loaded_icon(weak: slint::Weak<MainWindow>, attempt: u16) {
 
 #[cfg(test)]
 mod focus_hide_tests {
-    use super::hide_launcher_when_unfocused;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    use slint::ComponentHandle;
+
+    use super::{hide_launcher_when_unfocused, show_launcher, CatalogRefresh, MainWindow};
 
     #[test]
     fn open_custom_window_stays_up_when_another_app_is_clicked() {
         assert!(!hide_launcher_when_unfocused(true));
         assert!(hide_launcher_when_unfocused(false));
+    }
+
+    #[test]
+    fn summon_collapses_a_leftover_result_list() {
+        let ui = MainWindow::new().unwrap();
+        ui.set_list_viewport(280.0);
+        #[cfg(target_os = "macos")]
+        let catalog = {
+            let (handle, _requests) = lunaseek_platform_macos::catalog_requests();
+            CatalogRefresh {
+                handle,
+                requests: Arc::new(AtomicUsize::new(0)),
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let catalog = CatalogRefresh {
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(show_launcher(&ui, &catalog));
+        assert_eq!(ui.get_list_viewport(), 0.0);
+        let _ = ui.hide();
     }
 }

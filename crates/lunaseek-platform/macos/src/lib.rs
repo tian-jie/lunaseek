@@ -203,6 +203,36 @@ fn apply_vibrancy_macos(ns_view: *mut std::ffi::c_void) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+pub fn pick_executable() -> Option<std::path::PathBuf> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{NSArray, NSString};
+
+    let mtm = MainThreadMarker::new()?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setTreatsFilePackagesAsDirectories(false);
+    panel.setTitle(Some(&NSString::from_str("添加程序")));
+    let types = NSArray::from_retained_slice(&[
+        NSString::from_str("app"),
+        NSString::from_str("com.apple.application-bundle"),
+        NSString::from_str("public.unix-executable"),
+    ]);
+    panel.setAllowedFileTypes(Some(&types));
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    let path = panel.URL()?.path()?.to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn focus_input(ns_view: *mut std::ffi::c_void) -> bool {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSView;

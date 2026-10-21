@@ -9,6 +9,7 @@ pub use catalog::{custom_app, scan_installed_apps};
 pub use icons::{load_icons, IconRgba};
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use windows::core::{w, PCWSTR};
@@ -20,6 +21,9 @@ use windows::Win32::Graphics::Dwm::{
     DWM_BLURBEHIND,
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::MARGINS;
@@ -27,10 +31,73 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramData, FileOpenDialog, IFileOpenDialog, SHGetKnownFolderPath, ShellExecuteW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_STRICTFILETYPES,
+    KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, MSG, SW_SHOWNORMAL, WM_HOTKEY,
 };
+
+/// 本机所有用户共用的配置目录。走系统已知文件夹，不写死盘符。
+pub fn shared_config_dir() -> Option<PathBuf> {
+    unsafe { known_program_data() }.or_else(|| std::env::var_os("PROGRAMDATA").map(PathBuf::from))
+}
+
+unsafe fn known_program_data() -> Option<PathBuf> {
+    let pwstr = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None).ok()?;
+    let path = pwstr.to_string().ok().filter(|path| !path.is_empty());
+    CoTaskMemFree(Some(pwstr.as_ptr().cast()));
+    path.map(PathBuf::from)
+}
+
+/// 打开系统文件框，只列出可执行程序和快捷方式。取消时返回 `None`。
+pub fn pick_executable(owner: isize) -> Option<PathBuf> {
+    unsafe { open_executable_dialog(owner) }
+}
+
+unsafe fn open_executable_dialog(owner: isize) -> Option<PathBuf> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let dialog: IFileOpenDialog =
+        match CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
+            Ok(dialog) => dialog,
+            Err(error) => {
+                eprintln!("LunaSeek: 无法打开文件选择框：{error}");
+                return None;
+            }
+        };
+    let spec = [COMDLG_FILTERSPEC {
+        pszName: w!("程序 (*.exe; *.lnk)"),
+        pszSpec: w!("*.exe;*.lnk"),
+    }];
+    if let Err(error) = dialog.SetFileTypes(&spec) {
+        eprintln!("LunaSeek: 无法设置文件类型：{error}");
+        return None;
+    }
+    let _ = dialog.SetFileTypeIndex(1);
+    let _ = dialog.SetTitle(w!("添加程序"));
+    if let Ok(options) = dialog.GetOptions() {
+        let _ = dialog.SetOptions(
+            options
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_STRICTFILETYPES,
+        );
+    }
+    let hwnd = HWND(owner as *mut c_void);
+    let owner = if hwnd.0.is_null() { None } else { Some(hwnd) };
+    if dialog.Show(owner).is_err() {
+        return None;
+    }
+    let item = dialog.GetResult().ok()?;
+    let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = name.to_string().ok();
+    CoTaskMemFree(Some(name.as_ptr().cast()));
+    path.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
 
 /// 打开圆角模糊。`inset_px` 是阴影留白，模糊只铺在里面的圆角卡片上。
 pub fn apply_acrylic(hwnd_bits: isize, inset_px: i32) -> bool {
@@ -301,7 +368,7 @@ fn expand_environment(value: &str) -> String {
 mod tests {
     use super::{
         classify_shell_result, corner_diameter_px, expand_environment, round_blur_rect,
-        LaunchOutcome,
+        shared_config_dir, LaunchOutcome,
     };
 
     #[test]
@@ -326,6 +393,19 @@ mod tests {
         assert!(folded.starts_with('"'));
         assert!(folded.ends_with(r#"\system32\virtmgmt.msc""#));
         assert!(!folded.contains("%windir%"));
+    }
+
+    #[test]
+    fn shared_config_dir_uses_the_system_program_data_folder() {
+        let dir = shared_config_dir().expect("ProgramData");
+        assert!(dir.is_absolute());
+        assert!(dir.is_dir());
+        let from_env = std::env::var_os("PROGRAMDATA").map(std::path::PathBuf::from);
+        if let Some(from_env) = from_env {
+            assert_eq!(dir, from_env);
+        }
+        let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+        assert_ne!(Some(dir), local);
     }
 
     #[test]

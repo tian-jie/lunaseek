@@ -447,62 +447,93 @@ export component CustomShelf inherits Window {
                 VerticalLayout {
                     alignment: start;
                     for item[index] in custom-apps : Rectangle {
+                        property <bool> row-hot: row-hit.has-hover || remove-hit.has-hover;
                         width: 100%;
                         height: 48px;
                         border-radius: 6px;
-                        background: row-hit.has-hover ? selected-fill : transparent;
+                        background: row-hot ? selected-fill : transparent;
 
                         HorizontalLayout {
                             padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 10px;
+                            padding-right: 6px;
+                            spacing: 4px;
 
-                            VerticalLayout {
-                                width: 32px;
-                                alignment: center;
-                                if item.has-icon : Image {
-                                    source: item.icon;
-                                    width: 32px;
-                                    height: 32px;
-                                    vertical-stretch: 0;
-                                }
-                                if !item.has-icon : Rectangle {
-                                    width: 32px;
-                                    height: 32px;
-                                    border-radius: 8px;
-                                    background: icon-fill;
-                                    vertical-stretch: 0;
-                                }
-                            }
-
-                            Text {
-                                text: item.title;
-                                color: title-color;
-                                font-size: 15px;
-                                overflow: elide;
-                                vertical-alignment: center;
+                            row-hit := TouchArea {
                                 horizontal-stretch: 1;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.activate-custom(index);
+                                }
+
+                                HorizontalLayout {
+                                    width: 100%;
+                                    height: 100%;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        width: 32px;
+                                        alignment: center;
+                                        if item.has-icon : Image {
+                                            source: item.icon;
+                                            width: 32px;
+                                            height: 32px;
+                                            vertical-stretch: 0;
+                                        }
+                                        if !item.has-icon : Rectangle {
+                                            width: 32px;
+                                            height: 32px;
+                                            border-radius: 8px;
+                                            background: icon-fill;
+                                            vertical-stretch: 0;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: item.title;
+                                        color: title-color;
+                                        font-size: 15px;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
                             }
 
                             Rectangle {
-                                width: 28px;
-                            }
-                        }
+                                width: 36px;
+                                height: 36px;
+                                border-radius: 18px;
+                                cross-axis-self-alignment: center;
+                                background: remove-hit.has-hover ? (root.dark ? #ffffff18 : #0000000e) : transparent;
 
-                        row-hit := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.activate-custom(index);
-                            }
-                        }
+                                Rectangle {
+                                    width: 14px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: muted-color;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    transform-rotation: 45deg;
+                                    transform-origin: { x: self.width / 2, y: self.height / 2 };
+                                }
 
-                        if row-hit.has-hover : IconButton {
-                            x: parent.width - 36px;
-                            y: (parent.height - self.height) / 2;
-                            glyph: "\u{E711}";
-                            foreground: muted-color;
-                            triggered => {
-                                root.remove-custom(index);
+                                Rectangle {
+                                    width: 14px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: muted-color;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    transform-rotation: -45deg;
+                                    transform-origin: { x: self.width / 2, y: self.height / 2 };
+                                }
+
+                                remove-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.remove-custom(index);
+                                    }
+                                }
                             }
                         }
                     }

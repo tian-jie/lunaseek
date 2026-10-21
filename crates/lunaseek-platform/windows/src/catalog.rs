@@ -3,12 +3,23 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use lunaseek_core::{keys_from_names, AppId, AppRecord};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{LocalFree, ERROR_MORE_DATA, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     STGM,
 };
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+    WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS,
+};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 /// 把用户拖入的 `.exe` 或指向可执行文件的 `.lnk` 变成一条自定义程序。
@@ -60,16 +71,18 @@ fn read_prefix(path: &Path) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// 扫描开始菜单快捷方式和当前用户的打包应用。
+/// 扫描开始菜单快捷方式和交互会话登录用户的打包应用。
+/// 以其他管理员启动时，用户范围仍是会话登录者，不是进程账户。
 pub fn scan_installed_apps() -> Vec<AppRecord> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    let session = session_login_user();
     let mut merged: HashMap<AppId, Candidate> = HashMap::new();
-    for root in start_menu_roots() {
+    for root in start_menu_roots(session.as_ref()) {
         walk_shortcuts(&root, &mut merged);
     }
-    for record in packaged_apps() {
+    for record in packaged_apps(session.as_ref().map(|user| user.sid.as_str())) {
         merged.insert(record.id.clone(), Candidate { depth: 0, record });
     }
     let mut records: Vec<AppRecord> = merged.into_values().map(|item| item.record).collect();
@@ -82,15 +95,160 @@ struct Candidate {
     record: AppRecord,
 }
 
-fn start_menu_roots() -> Vec<PathBuf> {
+struct LoginUser {
+    sid: String,
+    profile: PathBuf,
+}
+
+fn start_menu_roots(session: Option<&LoginUser>) -> Vec<PathBuf> {
+    let program_data = std::env::var_os("ProgramData");
+    let app_data = std::env::var_os("APPDATA");
+    start_menu_roots_for(
+        program_data.as_deref().map(Path::new),
+        session.map(|user| user.profile.as_path()),
+        app_data.as_deref().map(Path::new),
+    )
+}
+
+/// 全用户开始菜单始终包含。能解析到交互会话登录者时用对方的配置文件，
+/// 解析失败才退回进程自己的 `APPDATA`。
+fn start_menu_roots_for(
+    program_data: Option<&Path>,
+    session_profile: Option<&Path>,
+    process_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        roots.push(PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs"));
+    if let Some(program_data) = program_data {
+        roots.push(program_data.join(r"Microsoft\Windows\Start Menu\Programs"));
     }
-    if let Some(app_data) = std::env::var_os("APPDATA") {
-        roots.push(PathBuf::from(app_data).join(r"Microsoft\Windows\Start Menu\Programs"));
+    if let Some(profile) = session_profile {
+        roots.push(profile.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs"));
+    } else if let Some(app_data) = process_app_data {
+        roots.push(app_data.join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     roots
+}
+
+/// 交互会话的登录用户。进程以其他管理员运行时，令牌用户和会话登录者不是同一个人。
+fn session_login_user() -> Option<LoginUser> {
+    let (domain, user) = session_account()?;
+    let sid = account_sid(&domain, &user)?;
+    let profile = profile_for_sid(&sid)?;
+    Some(LoginUser { sid, profile })
+}
+
+fn session_account() -> Option<(String, String)> {
+    unsafe {
+        let mut session_id = 0u32;
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).ok()?;
+        let user = wts_string(session_id, WTSUserName)?;
+        let domain = wts_string(session_id, WTSDomainName).unwrap_or_default();
+        Some((domain, user))
+    }
+}
+
+fn wts_string(session_id: u32, class: WTS_INFO_CLASS) -> Option<String> {
+    unsafe {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            class,
+            &mut buffer,
+            &mut bytes,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let value = if buffer.is_null() {
+            None
+        } else {
+            let text = buffer.to_string().ok();
+            WTSFreeMemory(buffer.as_ptr().cast());
+            text
+        };
+        value.filter(|text| !text.is_empty())
+    }
+}
+
+fn account_sid(domain: &str, user: &str) -> Option<String> {
+    let account = if domain.is_empty() {
+        user.to_string()
+    } else {
+        format!(r"{domain}\{user}")
+    };
+    let account_wide = wide_null(&account);
+    let mut sid = vec![0u8; 256];
+    let mut sid_len = sid.len() as u32;
+    let mut domain_buf = vec![0u16; 512];
+    let mut domain_len = domain_buf.len() as u32;
+    let mut name_use = SID_NAME_USE::default();
+    unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(account_wide.as_ptr()),
+            Some(PSID(sid.as_mut_ptr().cast())),
+            &mut sid_len,
+            Some(PWSTR(domain_buf.as_mut_ptr())),
+            &mut domain_len,
+            &mut name_use,
+        )
+        .ok()?;
+        string_sid(PSID(sid.as_mut_ptr().cast()))
+    }
+}
+
+fn string_sid(sid: PSID) -> Option<String> {
+    unsafe {
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut text).ok()?;
+        if text.is_null() {
+            return None;
+        }
+        let value = text.to_string().ok();
+        LocalFree(Some(HLOCAL(text.as_ptr().cast())));
+        value.filter(|sid| !sid.is_empty())
+    }
+}
+
+fn profile_for_sid(sid: &str) -> Option<PathBuf> {
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+    let wide_key = wide_null(&subkey);
+    let mut buffer = vec![0u16; 512];
+    unsafe {
+        loop {
+            let mut bytes = (buffer.len() * std::mem::size_of::<u16>()) as u32;
+            let status = RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wide_key.as_ptr()),
+                windows::core::w!("ProfileImagePath"),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            );
+            if status == ERROR_MORE_DATA {
+                let needed = bytes.div_ceil(2).max(buffer.len() as u32 + 1) as usize;
+                buffer.resize(needed, 0);
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            let path = string_from_wide(&buffer);
+            if path.is_empty() {
+                return None;
+            }
+            let profile = PathBuf::from(path);
+            return profile.is_dir().then_some(profile);
+        }
+    }
+}
+
+fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn walk_shortcuts(dir: &Path, merged: &mut HashMap<AppId, Candidate>) {
@@ -180,12 +338,17 @@ fn resolve_shortcut(path: &Path) -> Option<Resolved> {
     }
 }
 
-fn packaged_apps() -> Vec<AppRecord> {
+fn package_query_sid(session_sid: Option<&str>) -> String {
+    session_sid.unwrap_or("").to_string()
+}
+
+fn packaged_apps(session_sid: Option<&str>) -> Vec<AppRecord> {
+    let sid = package_query_sid(session_sid);
     let packages = windows::Management::Deployment::PackageManager::new().ok();
     let Some(manager) = packages else {
         return Vec::new();
     };
-    let found = match manager.FindPackagesByUserSecurityId(&windows::core::HSTRING::new()) {
+    let found = match manager.FindPackagesByUserSecurityId(&windows::core::HSTRING::from(sid)) {
         Ok(found) => found,
         Err(_) => return Vec::new(),
     };
@@ -263,6 +426,8 @@ fn string_from_wide(buffer: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::{should_skip_name, should_skip_target};
 
     #[test]
@@ -277,6 +442,63 @@ mod tests {
         let apps = super::scan_installed_apps();
         assert!(apps.len() > 5, "索引结果太少: {}", apps.len());
         assert!(apps.iter().any(|app| app.id.0.starts_with("win32:")));
+    }
+
+    #[test]
+    fn start_menu_uses_session_profile_instead_of_process_appdata() {
+        let roots = super::start_menu_roots_for(
+            Some(Path::new(r"C:\ProgramData")),
+            Some(Path::new(r"C:\Users\login")),
+            Some(Path::new(r"C:\Users\admin\AppData\Roaming")),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
+                PathBuf::from(
+                    r"C:\Users\login\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_menu_falls_back_to_process_appdata_when_session_profile_is_missing() {
+        let roots = super::start_menu_roots_for(
+            Some(Path::new(r"C:\ProgramData")),
+            None,
+            Some(Path::new(r"C:\Users\admin\AppData\Roaming")),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
+                PathBuf::from(
+                    r"C:\Users\admin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn packaged_apps_query_the_session_user_when_known() {
+        assert_eq!(super::package_query_sid(Some("S-1-5-21-1")), "S-1-5-21-1");
+        assert_eq!(super::package_query_sid(None), "");
+    }
+
+    #[test]
+    fn resolves_the_interactive_session_user() {
+        let user = super::session_login_user().expect("session login user");
+        assert!(user.sid.starts_with("S-1-"), "{}", user.sid);
+        assert!(user.profile.is_dir(), "{}", user.profile.display());
+        let programs = user
+            .profile
+            .join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs");
+        assert!(
+            programs.is_dir(),
+            "登录用户的开始菜单不存在: {}",
+            programs.display()
+        );
     }
 
     #[test]

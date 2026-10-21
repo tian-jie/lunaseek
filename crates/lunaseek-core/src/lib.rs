@@ -1,5 +1,12 @@
 //! 查询与排序。索引扫描和界面不在这个 crate 里。
 
+mod custom;
+pub use custom::{
+    accept_path, custom_id, decode_custom_paths, encode_custom_paths, host_os, is_elf, is_macho,
+    is_pe, list_viewport, merge_installed, normalize_dropped_path, split_command_args,
+    CustomCatalog, CustomEntry, HostOs, MAX_SEARCH_RESULTS,
+};
+
 use std::collections::HashMap;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};

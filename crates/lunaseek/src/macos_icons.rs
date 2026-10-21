@@ -150,8 +150,10 @@ impl IconLoader {
         state.pending = Some(
             records
                 .iter()
-                .filter(|record| record.id.0.starts_with("macos:"))
-                .take(8)
+                .filter(|record| {
+                    record.id.0.starts_with("macos:") || record.id.0.starts_with("custom:")
+                })
+                .take(64)
                 .map(|record| IconRequest {
                     id: record.id.0.clone(),
                     path: record.launch_file.clone(),

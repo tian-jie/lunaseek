@@ -36,12 +36,21 @@ export struct ResultRow {
     icon: image,
 }
 
+export struct CustomRow {
+    title: string,
+    has-icon: bool,
+    icon: image,
+}
+
 export component MainWindow inherits Window {
     in-out property <[ResultRow]> results;
     in-out property <string> query;
     in-out property <int> selected: 0;
     in-out property <bool> dark: true;
     in-out property <bool> acrylic: false;
+    in-out property <bool> custom-open: false;
+    in-out property <length> list-viewport: 0px;
+    in-out property <length> shadow-pad: 0px;
 
     in-out property <string> notice;
     callback query-changed(string);
@@ -49,6 +58,8 @@ export component MainWindow inherits Window {
     callback activate(int, bool);
     callback open-folder(int);
     callback focus-query();
+    callback custom-toggled(bool);
+    callback hide-shelf();
 
     title: "LunaSeek";
     no-frame: true;
@@ -56,10 +67,13 @@ export component MainWindow inherits Window {
     background: transparent;
     default-font-family: "Segoe UI Variable";
     default-font-size: 18px;
-    preferred-width: 680px;
-    min-width: 680px;
-    max-width: 680px;
-    preferred-height: 72px + results.length * 56px + (notice == "" ? 0px : 24px);
+    preferred-width: 680px + 2 * shadow-pad;
+    min-width: 680px + 2 * shadow-pad;
+    max-width: 680px + 2 * shadow-pad;
+    private property <length> shell-height: 72px + list-viewport + (notice == "" ? 0px : 24px) + 2 * shadow-pad;
+    preferred-height: shell-height;
+    min-height: shell-height;
+    max-height: shell-height;
 
     private property <color> panel: root.dark ? (root.acrylic ? #141414d9 : #1c1c1cf2) : (root.acrylic ? #ffffffd9 : #f4f4f4f2);
     private property <color> title-color: root.dark ? #fffffff2 : #111111;
@@ -67,196 +81,442 @@ export component MainWindow inherits Window {
     private property <color> selected-fill: root.dark ? #ffffff22 : #00000012;
     private property <color> icon-fill: root.dark ? #6ea8fe : #3b6fd8;
 
+    function ensure-selected-visible() {
+        if (root.results.length == 0 || list-flick.content-height <= list-flick.height) {
+            return;
+        }
+        if (-list-flick.content-y > root.selected * 56px) {
+            list-flick.content-y = -root.selected * 56px;
+        }
+        if (-list-flick.content-y + list-flick.height < root.selected * 56px + 56px) {
+            list-flick.content-y = -(root.selected * 56px + 56px - list-flick.height);
+        }
+    }
+
+    changed selected => {
+        root.ensure-selected-visible();
+    }
+
     focus-query => {
         input.focus();
     }
 
     Rectangle {
-        width: 100%;
-        height: 100%;
+        x: root.shadow-pad;
+        y: root.shadow-pad;
+        width: parent.width - 2 * root.shadow-pad;
+        height: parent.height - 2 * root.shadow-pad;
         background: panel;
         border-radius: 25px;
         clip: true;
+        drop-shadow-blur: root.shadow-pad > 0px ? 18px : 0px;
+        drop-shadow-offset-y: root.shadow-pad > 0px ? 4px : 0px;
+        drop-shadow-color: root.shadow-pad > 0px ? #00000059 : transparent;
 
         VerticalLayout {
-            padding-left: 28px;
-            padding-right: 12px;
-            padding-top: 8px;
-            padding-bottom: results.length > 0 ? 8px : 8px;
+                width: 100%;
+                padding-left: 28px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
 
-            Rectangle {
-                height: 56px;
-
-                if input.text == "" && input.preedit-text == "" : Text {
-                    text: "type to search";
-                    color: muted-color;
-                    font-size: 22px;
-                    horizontal-alignment: left;
-                    vertical-alignment: center;
-                    width: 100%;
-                    height: 100%;
-                }
-
-                input := TextInput {
-                    width: 100%;
-                    height: 100%;
-                    font-size: 22px;
-                    horizontal-alignment: left;
-                    vertical-alignment: center;
-                    color: title-color;
-                    text <=> root.query;
-                    edited => {
-                        root.query-changed(self.text);
-                    }
-
-                key-pressed(event) => {
-                    if (event.text == Key.Escape) {
-                        root.dismiss();
-                        return accept;
-                    }
-                    if (event.text == Key.UpArrow) {
-                        if (root.results.length > 0) {
-                            root.selected = Math.max(0, root.selected - 1);
-                        }
-                        return accept;
-                    }
-                    if (event.text == Key.DownArrow) {
-                        if (root.results.length > 0) {
-                            root.selected = Math.min(root.results.length - 1, root.selected + 1);
-                        }
-                        return accept;
-                    }
-                    if (event.modifiers.control && event.modifiers.shift && (event.text == "e" || event.text == "E")) {
-                        if (root.results.length > 0) {
-                            root.open-folder(root.selected);
-                        }
-                        return accept;
-                    }
-                    if (event.text == Key.Return) {
-                        if (root.results.length > 0) {
-                            root.activate(root.selected, event.modifiers.control);
-                        }
-                        return accept;
-                    }
-                    return reject;
-                }
-                }
-            }
-
-            if results.length > 0 : VerticalLayout {
-                alignment: start;
-                for item[index] in results : Rectangle {
-                    width: 100%;
+                HorizontalLayout {
                     height: 56px;
-                    border-radius: 6px;
-                    background: index == root.selected ? selected-fill : transparent;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
 
-                    HorizontalLayout {
-                        width: 100%;
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 12px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 56px;
 
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            HorizontalLayout {
-                                spacing: 12px;
-                                VerticalLayout {
-                                    width: 32px;
-                                    alignment: center;
-                                    if item.has-icon : Image {
-                                        source: item.icon;
-                                        width: 32px;
-                                        height: 32px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if !item.has-icon : Rectangle {
-                                        width: 32px;
-                                        height: 32px;
-                                        border-radius: 8px;
-                                        background: icon-fill;
-                                        vertical-stretch: 0;
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    spacing: 1px;
-                                    Text {
-                                        text: item.title;
-                                        color: title-color;
-                                        font-size: 18px;
-                                        overflow: elide;
-                                        horizontal-alignment: left;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 22px;
-                                    }
-                                    if item.subtitle != "" : Text {
-                                        text: item.subtitle;
-                                        color: muted-color;
-                                        font-size: 14px;
-                                        overflow: elide;
-                                        horizontal-alignment: left;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 18px;
-                                    }
-                                }
-                            }
-
-                            TouchArea {
-                                clicked => {
-                                    root.selected = index;
-                                    root.activate(index, false);
-                                }
-                            }
+                        if input.text == "" && input.preedit-text == "" : Text {
+                            text: "type to search";
+                            color: muted-color;
+                            font-size: 22px;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
                         }
 
-                        // 固定宽度，选中行出现图标时标题和 exe 不再左右挪动。
+                        input := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            font-size: 22px;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                            color: title-color;
+                            text <=> root.query;
+                            edited => {
+                                root.query-changed(self.text);
+                            }
+
+                            key-pressed(event) => {
+                                if (event.text == Key.Escape) {
+                                    if (root.custom-open) {
+                                        root.custom-open = false;
+                                        root.custom-toggled(false);
+                                    } else {
+                                        root.dismiss();
+                                    }
+                                    return accept;
+                                }
+                                if (event.text == Key.UpArrow) {
+                                    if (root.results.length > 0) {
+                                        root.selected = Math.max(0, root.selected - 1);
+                                    }
+                                    return accept;
+                                }
+                                if (event.text == Key.DownArrow) {
+                                    if (root.results.length > 0) {
+                                        root.selected = Math.min(root.results.length - 1, root.selected + 1);
+                                    }
+                                    return accept;
+                                }
+                                if (event.modifiers.control && event.modifiers.shift && (event.text == "e" || event.text == "E")) {
+                                    if (root.results.length > 0) {
+                                        root.open-folder(root.selected);
+                                    }
+                                    return accept;
+                                }
+                                if (event.text == Key.Return) {
+                                    if (root.results.length > 0) {
+                                        root.activate(root.selected, event.modifiers.control);
+                                    }
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 18px;
+                        cross-axis-self-alignment: center;
+                        background: plus-hit.has-hover || root.custom-open ? (root.dark ? #ffffff18 : #0000000e) : transparent;
+
                         Rectangle {
-                            width: 92px;
-                            VerticalLayout {
-                                alignment: center;
-                                if index == root.selected : HorizontalLayout {
-                                    alignment: end;
-                                    spacing: 2px;
-                                    IconButton {
-                                        glyph: "\u{E768}";
-                                        foreground: muted-color;
-                                        triggered => {
-                                            root.activate(index, false);
+                            width: 14px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: muted-color;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Rectangle {
+                            width: 2px;
+                            height: 14px;
+                            border-radius: 1px;
+                            background: muted-color;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        plus-hit := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.custom-open = !root.custom-open;
+                                root.custom-toggled(root.custom-open);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: list-viewport;
+                    width: 100%;
+
+                    list-flick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-height: results.length * 56px;
+                        interactive: self.content-height > self.height;
+
+                        VerticalLayout {
+                            alignment: start;
+                            for item[index] in results : Rectangle {
+                                width: 100%;
+                                height: 56px;
+                                border-radius: 6px;
+                                background: index == root.selected ? selected-fill : transparent;
+
+                                HorizontalLayout {
+                                    width: 100%;
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 12px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                width: 32px;
+                                                alignment: center;
+                                                if item.has-icon : Image {
+                                                    source: item.icon;
+                                                    width: 32px;
+                                                    height: 32px;
+                                                    vertical-stretch: 0;
+                                                }
+                                                if !item.has-icon : Rectangle {
+                                                    width: 32px;
+                                                    height: 32px;
+                                                    border-radius: 8px;
+                                                    background: icon-fill;
+                                                    vertical-stretch: 0;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: item.title;
+                                                    color: title-color;
+                                                    font-size: 18px;
+                                                    overflow: elide;
+                                                    horizontal-alignment: left;
+                                                    vertical-alignment: center;
+                                                    width: 100%;
+                                                    height: 22px;
+                                                }
+                                                if item.subtitle != "" : Text {
+                                                    text: item.subtitle;
+                                                    color: muted-color;
+                                                    font-size: 14px;
+                                                    overflow: elide;
+                                                    horizontal-alignment: left;
+                                                    vertical-alignment: center;
+                                                    width: 100%;
+                                                    height: 18px;
+                                                }
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.selected = index;
+                                                root.activate(index, false);
+                                            }
                                         }
                                     }
-                                    if item.can-elevate : IconButton {
-                                        glyph: "\u{EA18}";
-                                        foreground: muted-color;
-                                        triggered => {
-                                            root.activate(index, true);
-                                        }
-                                    }
-                                    if item.can-open-folder : IconButton {
-                                        glyph: "\u{E838}";
-                                        foreground: muted-color;
-                                        triggered => {
-                                            root.open-folder(index);
+
+                                    Rectangle {
+                                        width: 92px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            if index == root.selected : HorizontalLayout {
+                                                alignment: end;
+                                                spacing: 2px;
+                                                IconButton {
+                                                    glyph: "\u{E768}";
+                                                    foreground: muted-color;
+                                                    triggered => {
+                                                        root.activate(index, false);
+                                                    }
+                                                }
+                                                if item.can-elevate : IconButton {
+                                                    glyph: "\u{EA18}";
+                                                    foreground: muted-color;
+                                                    triggered => {
+                                                        root.activate(index, true);
+                                                    }
+                                                }
+                                                if item.can-open-folder : IconButton {
+                                                    glyph: "\u{E838}";
+                                                    foreground: muted-color;
+                                                    triggered => {
+                                                        root.open-folder(index);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+
+                    if results.length * 56px > list-viewport : Rectangle {
+                        x: parent.width - 6px;
+                        width: 4px;
+                        border-radius: 2px;
+                        background: muted-color;
+                        property <length> overflow: list-flick.content-height - list-flick.height;
+                        property <length> thumb-height: Math.max(24px, list-flick.height * list-flick.height / list-flick.content-height);
+                        height: thumb-height;
+                        y: (-list-flick.content-y) / overflow * (list-flick.height - thumb-height);
+                    }
+                }
+
+                if notice != "" : Text {
+                    text: notice;
+                    height: 24px;
+                    font-size: 14px;
+                    color: muted-color;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                }
+        }
+    }
+}
+
+export component CustomShelf inherits Window {
+    in-out property <[CustomRow]> custom-apps;
+    in-out property <bool> dark: true;
+    in-out property <bool> acrylic: false;
+    in-out property <bool> drop-active: false;
+    in-out property <length> shelf-height: 320px;
+    in-out property <length> shadow-pad: 0px;
+    callback activate-custom(int);
+    callback remove-custom(int);
+    callback dismiss();
+    callback focus-shelf();
+
+    title: "LunaSeek";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: "Segoe UI Variable";
+    default-font-size: 15px;
+    preferred-width: 280px + 2 * shadow-pad;
+    min-width: 280px + 2 * shadow-pad;
+    max-width: 280px + 2 * shadow-pad;
+    preferred-height: shelf-height;
+    min-height: 220px + 2 * shadow-pad;
+    max-height: shelf-height;
+
+    private property <color> panel: root.dark ? (root.acrylic ? #141414d9 : #1c1c1cf2) : (root.acrylic ? #ffffffd9 : #f4f4f4f2);
+    private property <color> title-color: root.dark ? #fffffff2 : #111111;
+    private property <color> muted-color: root.dark ? #ffffffcc : #252525;
+    private property <color> selected-fill: root.dark ? #ffffff22 : #00000012;
+    private property <color> icon-fill: root.dark ? #6ea8fe : #3b6fd8;
+
+    focus-shelf => {
+        scope.focus();
+    }
+
+    Rectangle {
+        x: root.shadow-pad;
+        y: root.shadow-pad;
+        width: parent.width - 2 * root.shadow-pad;
+        height: parent.height - 2 * root.shadow-pad;
+        background: drop-active ? (root.dark ? #ffffff18 : #00000010) : panel;
+        border-radius: 25px;
+        clip: true;
+        drop-shadow-blur: root.shadow-pad > 0px ? 18px : 0px;
+        drop-shadow-offset-y: root.shadow-pad > 0px ? 4px : 0px;
+        drop-shadow-color: root.shadow-pad > 0px ? #00000059 : transparent;
+
+        scope := FocusScope {
+            width: 100%;
+            height: 100%;
+
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.dismiss();
+                    return accept;
+                }
+                return reject;
+            }
+
+            if custom-apps.length == 0 : Text {
+                text: "把程序拖到这里";
+                color: muted-color;
+                font-size: 15px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+
+            shelf-flick := Flickable {
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+                content-height: custom-apps.length * 48px;
+                interactive: self.content-height > self.height;
+
+                VerticalLayout {
+                    alignment: start;
+                    for item[index] in custom-apps : Rectangle {
+                        width: 100%;
+                        height: 48px;
+                        border-radius: 6px;
+                        background: row-hit.has-hover ? selected-fill : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                width: 32px;
+                                alignment: center;
+                                if item.has-icon : Image {
+                                    source: item.icon;
+                                    width: 32px;
+                                    height: 32px;
+                                    vertical-stretch: 0;
+                                }
+                                if !item.has-icon : Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    background: icon-fill;
+                                    vertical-stretch: 0;
+                                }
+                            }
+
+                            Text {
+                                text: item.title;
+                                color: title-color;
+                                font-size: 15px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Rectangle {
+                                width: 28px;
+                            }
+                        }
+
+                        row-hit := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.activate-custom(index);
+                            }
+                        }
+
+                        if row-hit.has-hover : IconButton {
+                            x: parent.width - 36px;
+                            y: (parent.height - self.height) / 2;
+                            glyph: "\u{E711}";
+                            foreground: muted-color;
+                            triggered => {
+                                root.remove-custom(index);
+                            }
+                        }
+                    }
                 }
             }
 
-            if notice != "" : Text {
-                text: notice;
-                height: 24px;
-                font-size: 14px;
-                color: muted-color;
-                horizontal-alignment: left;
-                vertical-alignment: center;
+            if custom-apps.length * 48px > shelf-flick.height : Rectangle {
+                x: parent.width - 10px;
+                width: 4px;
+                border-radius: 2px;
+                background: muted-color;
+                property <length> overflow: shelf-flick.content-height - shelf-flick.height;
+                property <length> thumb-height: Math.max(24px, shelf-flick.height * shelf-flick.height / shelf-flick.content-height);
+                height: thumb-height;
+                y: 8px + (-shelf-flick.content-y) / overflow * (shelf-flick.height - thumb-height);
             }
         }
     }

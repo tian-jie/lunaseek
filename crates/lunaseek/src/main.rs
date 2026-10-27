@@ -662,7 +662,7 @@ fn bind_window(
     let activate_ui = ui.as_weak();
     let activate_hits = shown_hits.clone();
     let activate_catalog = catalog.clone();
-    ui.on_activate(move |index, elevated| {
+    ui.on_activate(move |index, launch_mode| {
         let Some(ui) = activate_ui.upgrade() else {
             return;
         };
@@ -670,7 +670,7 @@ fn bind_window(
         let Some(record) = record else {
             return;
         };
-        open_selected(&ui, &record, elevated, &activate_catalog);
+        open_selected(&ui, &record, launch_mode, &activate_catalog);
     });
     let folder_ui = ui.as_weak();
     let folder_catalog = catalog.clone();
@@ -735,7 +735,7 @@ fn bind_window(
         let Some(record) = record else {
             return;
         };
-        open_selected(&ui, &record, false, &custom_activate_catalog);
+        open_selected(&ui, &record, 0, &custom_activate_catalog);
     });
     let remove_ui = ui.as_weak();
     let remove_custom = custom.clone();
@@ -987,7 +987,8 @@ fn hide_launcher_when_unfocused(custom_open: bool) -> bool {
     !custom_open
 }
 
-fn open_selected(ui: &MainWindow, record: &AppRecord, elevated: bool, catalog: &CatalogRefresh) {
+fn open_selected(ui: &MainWindow, record: &AppRecord, launch_mode: i32, catalog: &CatalogRefresh) {
+    let elevated = launch_mode == 2;
     if elevated && !record.can_elevate {
         ui.set_notice("无法以管理员运行".into());
         return;
@@ -999,7 +1000,7 @@ fn open_selected(ui: &MainWindow, record: &AppRecord, elevated: bool, catalog: &
     let weak = ui.as_weak();
     let catalog = catalog.clone();
     std::thread::spawn(move || {
-        let outcome = launch_app(&file, &args, elevated);
+        let outcome = launch_app(&file, &args, launch_mode);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -1029,9 +1030,10 @@ enum LaunchReport {
 }
 
 #[cfg(windows)]
-fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
-    use lunaseek_platform_windows::LaunchOutcome;
-    match lunaseek_platform_windows::launch(file, args, elevated) {
+fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
+    use lunaseek_platform_windows::{LaunchMode, LaunchOutcome};
+    let mode = LaunchMode::from_ui(launch_mode);
+    match lunaseek_platform_windows::launch(file, args, mode) {
         LaunchOutcome::Started => LaunchReport::Started,
         LaunchOutcome::Cancelled => LaunchReport::Cancelled,
         LaunchOutcome::Failed => LaunchReport::Failed,
@@ -1039,7 +1041,8 @@ fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
+fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
+    let elevated = launch_mode == 2;
     if elevated {
         eprintln!("LunaSeek: macOS 应用不支持管理员模式");
         return LaunchReport::Failed;
@@ -1068,7 +1071,8 @@ fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
 }
 
 #[cfg(target_os = "linux")]
-fn launch_app(file: &str, args: &str, elevated: bool) -> LaunchReport {
+fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
+    let elevated = launch_mode == 2;
     if elevated {
         eprintln!("LunaSeek: Linux 应用不支持管理员模式");
         return LaunchReport::Failed;

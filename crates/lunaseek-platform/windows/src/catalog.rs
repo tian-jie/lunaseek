@@ -129,6 +129,16 @@ fn start_menu_roots_for(
     roots
 }
 
+/// 交互会话登录用户的 SID 字符串，供启动身份判断复用。
+pub fn interactive_login_sid() -> Option<String> {
+    session_login_user().map(|user| user.sid)
+}
+
+/// 解析快捷方式目标，供无法用 ShellExecute 打开 `.lnk` 的启动路径使用。
+pub fn resolve_shortcut_launch(path: &Path) -> Option<(String, String)> {
+    resolve_shortcut(path).map(|resolved| (resolved.file, resolved.args))
+}
+
 /// 交互会话的登录用户。进程以其他管理员运行时，令牌用户和会话登录者不是同一个人。
 fn session_login_user() -> Option<LoginUser> {
     let (domain, user) = session_account()?;

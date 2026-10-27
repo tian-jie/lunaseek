@@ -4,6 +4,7 @@
 
 mod catalog;
 mod icons;
+mod launch_as_user;
 
 pub use catalog::{custom_app, scan_installed_apps};
 pub use icons::{load_icons, IconRgba};
@@ -296,6 +297,30 @@ pub enum LaunchOutcome {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// 交互会话登录用户（Enter / 点击行）。
+    LoginUser,
+    /// 当前进程令牌（Ctrl+Enter）。
+    ProcessUser,
+    /// UAC 提权（盾牌按钮）。
+    RunAs,
+}
+
+pub fn launch_mode_from_ui(mode: i32) -> LaunchMode {
+    match mode {
+        1 => LaunchMode::ProcessUser,
+        2 => LaunchMode::RunAs,
+        _ => LaunchMode::LoginUser,
+    }
+}
+
+impl LaunchMode {
+    pub fn from_ui(mode: i32) -> Self {
+        launch_mode_from_ui(mode)
+    }
+}
+
 pub fn classify_shell_result(code: isize, elevated: bool) -> LaunchOutcome {
     if code > 32 {
         LaunchOutcome::Started
@@ -306,7 +331,23 @@ pub fn classify_shell_result(code: isize, elevated: bool) -> LaunchOutcome {
     }
 }
 
-pub fn launch(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
+pub fn launch(file: &str, args: &str, mode: LaunchMode) -> LaunchOutcome {
+    match mode {
+        LaunchMode::LoginUser => launch_as_user::launch_as_login_user(file, args),
+        LaunchMode::ProcessUser => shell_execute_open(file, args),
+        LaunchMode::RunAs => shell_execute_runas(file, args),
+    }
+}
+
+pub(crate) fn shell_execute_open(file: &str, args: &str) -> LaunchOutcome {
+    shell_execute(file, args, false)
+}
+
+fn shell_execute_runas(file: &str, args: &str) -> LaunchOutcome {
+    shell_execute(file, args, true)
+}
+
+fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
     // ShellExecuteW expands variables in the file path, but passes arguments
     // through unchanged. Shortcut arguments such as "%windir%\System32\virtmgmt.msc"
     // must be expanded here, matching how Explorer launches a .lnk.
@@ -331,7 +372,7 @@ pub fn launch(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
 }
 
 pub fn reveal_in_folder(path: &str) -> LaunchOutcome {
-    launch("explorer.exe", &format!("/select,\"{path}\""), false)
+    launch("explorer.exe", &format!("/select,\"{path}\""), LaunchMode::LoginUser)
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -367,8 +408,8 @@ fn expand_environment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_shell_result, corner_diameter_px, expand_environment, round_blur_rect,
-        shared_config_dir, LaunchOutcome,
+        classify_shell_result, corner_diameter_px, expand_environment, launch_mode_from_ui,
+        round_blur_rect, shared_config_dir, LaunchMode, LaunchOutcome,
     };
 
     #[test]
@@ -430,5 +471,13 @@ mod tests {
     fn leaves_arguments_without_variables_unchanged() {
         let args = r#"/select,"C:\Windows""#;
         assert_eq!(expand_environment(args), args);
+    }
+
+    #[test]
+    fn ui_launch_mode_mapping() {
+        assert_eq!(launch_mode_from_ui(0), LaunchMode::LoginUser);
+        assert_eq!(launch_mode_from_ui(1), LaunchMode::ProcessUser);
+        assert_eq!(launch_mode_from_ui(2), LaunchMode::RunAs);
+        assert_eq!(launch_mode_from_ui(99), LaunchMode::LoginUser);
     }
 }

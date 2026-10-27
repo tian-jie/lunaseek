@@ -351,8 +351,10 @@ fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
     // ShellExecuteW expands variables in the file path, but passes arguments
     // through unchanged. Shortcut arguments such as "%windir%\System32\virtmgmt.msc"
     // must be expanded here, matching how Explorer launches a .lnk.
-    let file = wide(&expand_environment(file));
+    let file_expanded = expand_environment(file);
+    let file = wide(&file_expanded);
     let args = wide(&expand_environment(args));
+    let cwd = wide(&working_directory_for_launch(&file_expanded));
     let verb = wide(if elevated { "runas" } else { "open" });
     let code = unsafe {
         ShellExecuteW(
@@ -364,11 +366,47 @@ fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
             } else {
                 PCWSTR::null()
             },
-            PCWSTR::null(),
+            PCWSTR(cwd.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
     classify_shell_result(code.0 as isize, elevated)
+}
+
+/// 子进程工作目录：快捷方式「起始位置」、否则目标/可执行文件所在目录。
+pub(crate) fn working_directory_for_launch(file: &str) -> String {
+    use std::path::Path;
+
+    let path = Path::new(file);
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+    {
+        if let Some(dir) = catalog::shortcut_working_directory(path) {
+            let dir = expand_environment(&dir);
+            if !dir.is_empty() {
+                return dir;
+            }
+        }
+        if let Some((target, _)) = catalog::resolve_shortcut_launch(path) {
+            let target = expand_environment(&target);
+            if let Some(parent) = Path::new(&target).parent().and_then(|dir| dir.to_str()) {
+                if !parent.is_empty() {
+                    return parent.to_string();
+                }
+            }
+        }
+    }
+    path.parent()
+        .and_then(|dir| dir.to_str())
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| dir.to_string())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_string())
+        })
 }
 
 pub fn reveal_in_folder(path: &str) -> LaunchOutcome {
@@ -409,8 +447,17 @@ fn expand_environment(value: &str) -> String {
 mod tests {
     use super::{
         classify_shell_result, corner_diameter_px, expand_environment, launch_mode_from_ui,
-        round_blur_rect, shared_config_dir, LaunchMode, LaunchOutcome,
+        round_blur_rect, shared_config_dir, working_directory_for_launch, LaunchMode,
+        LaunchOutcome,
     };
+
+    #[test]
+    fn launch_working_directory_uses_executable_parent() {
+        assert_eq!(
+            working_directory_for_launch(r"C:\Apps\MyTool\bin\app.exe"),
+            r"C:\Apps\MyTool\bin"
+        );
+    }
 
     #[test]
     fn shell_success_is_above_32() {

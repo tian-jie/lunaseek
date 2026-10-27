@@ -1,5 +1,6 @@
 //! 用户拖入的自定义可执行程序：识别、去重、与系统索引合并。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::{keys_from_names, AppId, AppRecord};
@@ -91,8 +92,75 @@ pub fn custom_id(os: HostOs, path: &str) -> AppId {
 }
 
 pub fn merge_installed(mut installed: Vec<AppRecord>, custom: &[AppRecord]) -> Vec<AppRecord> {
+    let os = host_os();
+    installed = dedupe_installed_records(os, installed);
+    let pinned: HashSet<(String, String)> = custom
+        .iter()
+        .map(|record| launch_identity(os, record))
+        .collect();
+    if !pinned.is_empty() {
+        installed.retain(|record| !pinned.contains(&launch_identity(os, record)));
+    }
     installed.extend(custom.iter().cloned());
     installed
+}
+
+fn launch_identity(os: HostOs, record: &AppRecord) -> (String, String) {
+    (
+        normalize_launch_path(os, &record.launch_file),
+        record.launch_args.to_ascii_lowercase(),
+    )
+}
+
+fn normalize_launch_path(os: HostOs, file: &str) -> String {
+    if file.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(file);
+    let resolved = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| file.to_string());
+    match os {
+        HostOs::Windows => resolved.to_lowercase(),
+        HostOs::Macos | HostOs::Linux => resolved,
+    }
+}
+
+fn dedupe_installed_records(os: HostOs, records: Vec<AppRecord>) -> Vec<AppRecord> {
+    let mut seen: HashMap<(String, String), AppRecord> = HashMap::new();
+    for record in records {
+        let key = launch_identity(os, &record);
+        let replace = match seen.get(&key) {
+            Some(existing) => prefer_installed_record(&record, existing),
+            None => true,
+        };
+        if replace {
+            seen.insert(key, record);
+        }
+    }
+    seen.into_values().collect()
+}
+
+fn prefer_installed_record(candidate: &AppRecord, current: &AppRecord) -> bool {
+    let candidate_dup = looks_like_duplicate_title(&candidate.title);
+    let current_dup = looks_like_duplicate_title(&current.title);
+    if candidate_dup != current_dup {
+        return !candidate_dup;
+    }
+    candidate.title.len() < current.title.len()
+        || (candidate.title.len() == current.title.len()
+            && candidate.subtitle.len() < current.subtitle.len())
+}
+
+fn looks_like_duplicate_title(title: &str) -> bool {
+    title.ends_with(')')
+        && title.rfind(" (").is_some_and(|index| {
+            title[index + 2..title.len() - 1]
+                .chars()
+                .all(|ch| ch.is_ascii_digit())
+        })
 }
 
 /// 结果列表在工作区放得下时返回内容高度；放不下时返回整行可见高度，并要求滚动。
@@ -506,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_keeps_system_and_custom_records_for_the_same_program() {
+    fn merge_keeps_custom_and_hides_installed_duplicate() {
         let installed = AppRecord {
             id: AppId(r"win32:c:\windows\notepad.exe\0".into()),
             title: "Notepad".into(),
@@ -517,10 +585,9 @@ mod tests {
             can_elevate: true,
         };
         let custom = entry(r"C:\Windows\notepad.exe", "notepad").into_record();
-        let merged = merge_installed(vec![installed.clone()], &[custom.clone()]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].id, installed.id);
-        assert_eq!(merged[1].id, custom.id);
+        let merged = merge_installed(vec![installed], &[custom.clone()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, custom.id);
         let hits = search(
             &Snapshot { records: merged },
             &HashMap::new(),
@@ -528,7 +595,32 @@ mod tests {
             MAX_SEARCH_RESULTS,
             0,
         );
-        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn merge_dedupes_installed_shortcuts_to_the_same_executable() {
+        let first = AppRecord {
+            id: AppId(r"win32:c:\apps\tool.exe\0".into()),
+            title: "Tool".into(),
+            keys: keys_from_names("Tool", "tool.exe"),
+            subtitle: "tool.exe".into(),
+            launch_file: r"C:\Apps\tool.exe".into(),
+            launch_args: String::new(),
+            can_elevate: true,
+        };
+        let second = AppRecord {
+            id: AppId(r"win32:c:/apps/tool.exe\0".into()),
+            title: "Tool (2)".into(),
+            keys: keys_from_names("Tool (2)", "tool.exe"),
+            subtitle: "tool.exe".into(),
+            launch_file: r"C:/Apps/tool.exe".into(),
+            launch_args: String::new(),
+            can_elevate: true,
+        };
+        let merged = merge_installed(vec![first, second], &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].title, "Tool");
     }
 
     #[test]

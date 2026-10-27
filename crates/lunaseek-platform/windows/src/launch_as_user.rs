@@ -9,9 +9,9 @@ use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW,
     PSID, SE_DEBUG_NAME, SE_IMPERSONATE_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
-    TokenElevation, TokenLinkedToken, TokenPrimary, TokenUser, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_PRIVILEGES,
-    TOKEN_QUERY,
+    TokenElevation, TokenLinkedToken, TokenPrimary, TokenUser, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -22,7 +22,8 @@ use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnviron
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, LOGON_WITH_PROFILE,
+    CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+    PROCESS_QUERY_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 
 use crate::catalog::{interactive_login_sid, resolve_shortcut_launch};
@@ -72,16 +73,30 @@ pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
     match strategy {
         LoginLaunchStrategy::ShellOpen => crate::shell_execute_open(file, args),
         LoginLaunchStrategy::LinkedToken => {
+            let launch_target = file;
             let (file, args) = resolve_for_token_launch(file, args);
-            launch_with_token(|| linked_login_token(), &file, &args)
+            let session = session_sid.clone();
+            launch_with_token(
+                || {
+                    linked_login_token().or_else(|| {
+                        session
+                            .as_deref()
+                            .and_then(|sid| explorer_login_token(sid))
+                    })
+                },
+                launch_target,
+                &file,
+                &args,
+            )
         }
         LoginLaunchStrategy::ExplorerToken => {
             let session = match session_sid {
                 Some(session) => session,
                 None => return LaunchOutcome::Failed,
             };
+            let launch_target = file;
             let (file, args) = resolve_for_token_launch(file, args);
-            launch_with_token(|| explorer_login_token(&session), &file, &args)
+            launch_with_token(|| explorer_login_token(&session), launch_target, &file, &args)
         }
     }
 }
@@ -114,13 +129,14 @@ fn resolve_for_token_launch(file: &str, args: &str) -> (String, String) {
 
 fn launch_with_token(
     token_source: impl FnOnce() -> Option<HANDLE>,
+    launch_target: &str,
     file: &str,
     args: &str,
 ) -> LaunchOutcome {
     let Some(token) = token_source() else {
         return LaunchOutcome::Failed;
     };
-    let outcome = create_process_with_token(token, file, args);
+    let outcome = create_process_with_token(token, launch_target, file, args);
     unsafe {
         let _ = CloseHandle(token);
     }
@@ -146,12 +162,17 @@ fn explorer_login_token(session_sid: &str) -> Option<HANDLE> {
     enable_privilege(SE_DEBUG_NAME)?;
     let pid = find_session_explorer_pid(session_sid)?;
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid).ok()?;
         let mut token = HANDLE::default();
         let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY;
-        OpenProcessToken(process, access, &mut token).ok()?;
+        if OpenProcessToken(process, access, &mut token).is_err() {
+            let _ = CloseHandle(process);
+            return None;
+        }
         let _ = CloseHandle(process);
-        duplicate_primary_token(token)
+        let primary = duplicate_primary_token(token);
+        let _ = CloseHandle(token);
+        primary
     }
 }
 
@@ -161,6 +182,8 @@ fn duplicate_primary_token(token: HANDLE) -> Option<HANDLE> {
         let access = TOKEN_ASSIGN_PRIMARY
             | TOKEN_DUPLICATE
             | TOKEN_QUERY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID
             | TOKEN_ADJUST_PRIVILEGES;
         DuplicateTokenEx(
             token,
@@ -246,7 +269,7 @@ fn is_explorer_exe(name: &[u16; 260]) -> bool {
 
 fn process_user_sid(pid: u32) -> Option<String> {
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid).ok()?;
         let mut token = HANDLE::default();
         OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
         let _ = CloseHandle(process);
@@ -341,10 +364,64 @@ fn enable_privilege(name: PCWSTR) -> Option<()> {
     }
 }
 
-fn create_process_with_token(token: HANDLE, file: &str, args: &str) -> LaunchOutcome {
+fn resolve_executable_for_launch(file: &str) -> String {
+    // CreateProcess 不接受 canonicalize 产生的 `\\?\` 前缀，ShellExecute 则可以。
+    let file = expand_environment(file);
+    let path = Path::new(&file);
+    if path.is_absolute() && path.is_file() {
+        return file;
+    }
+    if file.eq_ignore_ascii_case("explorer.exe") {
+        let system = expand_environment(r"%SystemRoot%\explorer.exe");
+        if Path::new(&system).is_file() {
+            return system;
+        }
+    }
+    if let Some(resolved) = search_path_executable(&file) {
+        return resolved;
+    }
+    file
+}
+
+fn search_path_executable(file: &str) -> Option<String> {
+    if file.contains('\\') || file.contains('/') {
+        return None;
+    }
+    let pathext = std::env::var_os("PATHEXT").unwrap_or_else(|| std::ffi::OsString::from(".EXE"));
+    let extensions: Vec<String> = pathext
+        .to_string_lossy()
+        .split(';')
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| ext.to_ascii_lowercase())
+        .collect();
+    let mut candidates = vec![file.to_string()];
+    let lower = file.to_ascii_lowercase();
+    for ext in extensions {
+        if !lower.ends_with(&ext) {
+            candidates.push(format!("{file}{ext}"));
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn create_process_with_token(
+    token: HANDLE,
+    launch_target: &str,
+    file: &str,
+    args: &str,
+) -> LaunchOutcome {
     unsafe {
-        let application = wide(file);
-        let mut command_line = wide(&command_line(file, args));
+        let executable = resolve_executable_for_launch(file);
+        let mut command_line = wide(&command_line(&executable, args));
         let mut desktop = wide("winsta0\\default");
         let mut environment: *mut c_void = std::ptr::null_mut();
         if CreateEnvironmentBlock(&mut environment, Some(token), false).is_err() {
@@ -353,24 +430,27 @@ fn create_process_with_token(token: HANDLE, file: &str, args: &str) -> LaunchOut
         let mut startup = STARTUPINFOW::default();
         startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         startup.lpDesktop = PWSTR(desktop.as_mut_ptr());
-        startup.dwFlags = windows::Win32::System::Threading::STARTUPINFOW_FLAGS(0);
+        startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_SHOWNORMAL.0 as u16;
         let mut info = PROCESS_INFORMATION::default();
-        let cwd = working_directory(file);
+        let cwd = crate::working_directory_for_launch(launch_target);
         let cwd_wide = wide(&cwd);
+        // 登录用户的配置文件已经加载。LOGON_WITH_PROFILE 会再次加载并因缺少
+        // SeRestore/SeTcb 权限失败，子进程不会起来。
         let result = CreateProcessWithTokenW(
             token,
-            LOGON_WITH_PROFILE,
-            PCWSTR(application.as_ptr()),
+            CREATE_PROCESS_LOGON_FLAGS(0),
+            PCWSTR::null(),
             Some(PWSTR(command_line.as_mut_ptr())),
-            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(0),
+            CREATE_UNICODE_ENVIRONMENT,
             Some(environment),
             PCWSTR(cwd_wide.as_ptr()),
             &startup,
             &mut info,
         );
         let _ = DestroyEnvironmentBlock(environment);
-        if result.is_err() {
+        if let Err(error) = result {
+            eprintln!("LunaSeek: 无法以登录用户启动 {executable}：{error}");
             return LaunchOutcome::Failed;
         }
         let _ = CloseHandle(info.hProcess);
@@ -387,24 +467,11 @@ fn command_line(file: &str, args: &str) -> String {
     }
 }
 
-fn working_directory(file: &str) -> String {
-    let path = Path::new(file);
-    path.parent()
-        .and_then(|dir| dir.to_str())
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| dir.to_string())
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|dir| dir.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".".to_string())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_login_launch_strategy, login_token_missing_is_failure, LoginLaunchStrategy,
+        choose_login_launch_strategy, login_token_missing_is_failure, resolve_executable_for_launch,
+        LoginLaunchStrategy,
     };
 
     #[test]
@@ -437,6 +504,16 @@ mod tests {
             choose_login_launch_strategy(true, Some("S-1-5-21"), None),
             LoginLaunchStrategy::ExplorerToken
         );
+    }
+
+    #[test]
+    fn launch_path_stays_a_normal_dos_path() {
+        let resolved = resolve_executable_for_launch(r"C:\Windows\System32\notepad.exe");
+        assert!(
+            !resolved.starts_with(r"\\?\"),
+            "CreateProcess 不能使用扩展路径: {resolved}"
+        );
+        assert!(resolved.eq_ignore_ascii_case(r"C:\Windows\System32\notepad.exe"));
     }
 
     #[test]

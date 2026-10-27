@@ -139,6 +139,28 @@ pub fn resolve_shortcut_launch(path: &Path) -> Option<(String, String)> {
     resolve_shortcut(path).map(|resolved| (resolved.file, resolved.args))
 }
 
+/// 快捷方式属性里的「起始位置」，未设置时返回 `None`。
+pub fn shortcut_working_directory(path: &Path) -> Option<String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
+        let mut buffer = vec![0u16; 1024];
+        link.GetWorkingDirectory(&mut buffer).ok()?;
+        let dir = string_from_wide(&buffer);
+        if dir.is_empty() {
+            None
+        } else {
+            Some(dir)
+        }
+    }
+}
+
 /// 交互会话的登录用户。进程以其他管理员运行时，令牌用户和会话登录者不是同一个人。
 fn session_login_user() -> Option<LoginUser> {
     let (domain, user) = session_account()?;
@@ -297,13 +319,14 @@ fn shortcut_record(path: &Path) -> Option<AppRecord> {
     if should_skip_target(&resolved.file) {
         return None;
     }
-    let executable = Path::new(&resolved.file)
+    let launch_file = normalize_resolved_launch_path(&resolved.file);
+    let executable = Path::new(&launch_file)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
     let id = AppId(format!(
         "win32:{}\\0{}",
-        resolved.file.to_lowercase(),
+        launch_file.to_lowercase(),
         resolved.args.to_lowercase()
     ));
     Some(AppRecord {
@@ -311,10 +334,18 @@ fn shortcut_record(path: &Path) -> Option<AppRecord> {
         title: display.clone(),
         keys: keys_from_names(&display, &executable),
         subtitle: executable,
-        launch_file: resolved.file,
+        launch_file,
         launch_args: resolved.args,
         can_elevate: true,
     })
+}
+
+fn normalize_resolved_launch_path(file: &str) -> String {
+    let path = Path::new(file);
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| file.to_string())
 }
 
 struct Resolved {

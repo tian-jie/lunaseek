@@ -1,9 +1,9 @@
+# 仅在 GitHub Release 发布时构建并上传各平台压缩包，不做 CI / 测试 / 其他任务。
 name: Release
 
 on:
   release:
     types: [published]
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -72,7 +72,7 @@ jobs:
       - name: Package macOS
         if: runner.os == 'macOS'
         env:
-          VERSION: ${{ github.event.release.tag_name || '0.1.0' }}
+          VERSION: ${{ github.event.release.tag_name }}
         run: sh .github/scripts/package-macos.sh "${{ matrix.target }}" "${{ matrix.archive }}" "$VERSION"
 
       - name: Package Linux
@@ -83,14 +83,7 @@ jobs:
           chmod +x dist/lunaseek
           zip -j "${{ matrix.archive }}" dist/lunaseek
 
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
-
       - name: Attach to GitHub Release
-        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" "${{ matrix.archive }}" --clobber

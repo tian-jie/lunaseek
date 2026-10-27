@@ -1371,7 +1371,13 @@ fn foreground_is_ime() -> bool {
 
 #[cfg(windows)]
 fn start_hotkey(on_press: impl Fn() + Send + Sync + 'static) {
-    lunaseek_platform_windows::listen_alt_space(on_press);
+    lunaseek_platform_windows::listen_alt_space(on_press, || {
+        if let Err(error) = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        }) {
+            eprintln!("LunaSeek: 无法退出：{error}");
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]

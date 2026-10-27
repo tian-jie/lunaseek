@@ -5,6 +5,7 @@
 mod catalog;
 mod icons;
 mod launch_as_user;
+mod tray;
 
 pub use catalog::{custom_app, scan_installed_apps};
 pub use icons::{load_icons, IconRgba};
@@ -39,7 +40,8 @@ use windows::Win32::UI::Shell::{
     KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, MSG, SW_SHOWNORMAL, WM_HOTKEY,
+    DestroyWindow, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, MSG,
+    SW_SHOWNORMAL, WM_HOTKEY,
 };
 
 /// 本机所有用户共用的配置目录。走系统已知文件夹，不写死盘符。
@@ -273,18 +275,29 @@ pub fn foreground_looks_like_ime() -> bool {
     }
 }
 
-/// 在独立线程注册 `Alt+Space`。注册失败时打印冲突并返回，不退出进程。
-pub fn listen_alt_space(mut on_press: impl FnMut() + Send + 'static) -> JoinHandle<()> {
+/// 在独立线程注册 `Alt+Space` 与通知区域图标。注册失败时打印冲突并返回，不退出进程。
+pub fn listen_alt_space(
+    mut on_press: impl FnMut() + Send + 'static,
+    on_exit: impl Fn() + Send + 'static,
+) -> JoinHandle<()> {
     std::thread::spawn(move || unsafe {
+        let hwnd = match tray::create_tray_host_window(Box::new(on_exit)) {
+            Some(hwnd) => hwnd,
+            None => return,
+        };
         let modifiers = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0);
-        if RegisterHotKey(None, 1, modifiers, u32::from(VK_SPACE.0)).is_err() {
+        if RegisterHotKey(Some(hwnd), 1, modifiers, u32::from(VK_SPACE.0)).is_err() {
             eprintln!("LunaSeek: Alt+Space 注册失败，可能已被其他程序占用。");
+            let _ = DestroyWindow(hwnd);
             return;
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {
                 on_press();
+            } else {
+                let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                let _ = windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
             }
         }
     })

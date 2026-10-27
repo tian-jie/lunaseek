@@ -55,7 +55,8 @@ export component MainWindow inherits Window {
     in-out property <string> notice;
     callback query-changed(string);
     callback dismiss();
-    callback activate(int, bool);
+    // launch-mode: 0 = 登录用户, 1 = 进程用户 (Ctrl+Enter), 2 = UAC 提权
+    callback activate(int, int);
     callback open-folder(int);
     callback focus-query();
     callback custom-toggled(bool);
@@ -181,7 +182,7 @@ export component MainWindow inherits Window {
                                 }
                                 if (event.text == Key.Return) {
                                     if (root.results.length > 0) {
-                                        root.activate(root.selected, event.modifiers.control);
+                                        root.activate(root.selected, event.modifiers.control ? 1 : 0);
                                     }
                                     return accept;
                                 }
@@ -301,7 +302,7 @@ export component MainWindow inherits Window {
                                         TouchArea {
                                             clicked => {
                                                 root.selected = index;
-                                                root.activate(index, false);
+                                                root.activate(index, 0);
                                             }
                                         }
                                     }
@@ -317,14 +318,14 @@ export component MainWindow inherits Window {
                                                     glyph: "\u{E768}";
                                                     foreground: muted-color;
                                                     triggered => {
-                                                        root.activate(index, false);
+                                                        root.activate(index, 0);
                                                     }
                                                 }
                                                 if item.can-elevate : IconButton {
                                                     glyph: "\u{EA18}";
                                                     foreground: muted-color;
                                                     triggered => {
-                                                        root.activate(index, true);
+                                                        root.activate(index, 2);
                                                     }
                                                 }
                                                 if item.can-open-folder : IconButton {

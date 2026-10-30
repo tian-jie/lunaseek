@@ -365,8 +365,8 @@ fn enable_privilege(name: PCWSTR) -> Option<()> {
 }
 
 fn resolve_executable_for_launch(file: &str) -> String {
-    // CreateProcess 不接受 canonicalize 产生的 `\\?\` 前缀，ShellExecute 则可以。
-    let file = expand_environment(file);
+    // CreateProcessWithTokenW 不接受 canonicalize 产生的 `\\?\` 前缀。
+    let file = crate::dos_path(&expand_environment(file));
     let path = Path::new(&file);
     if path.is_absolute() && path.is_file() {
         return file;
@@ -514,6 +514,17 @@ mod tests {
             "CreateProcess 不能使用扩展路径: {resolved}"
         );
         assert!(resolved.eq_ignore_ascii_case(r"C:\Windows\System32\notepad.exe"));
+    }
+
+    #[test]
+    fn canonical_prefix_is_removed_before_create_process() {
+        let resolved = resolve_executable_for_launch(
+            r"\\?\C:\Users\ktian01\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+        );
+        assert_eq!(
+            resolved,
+            r"C:\Users\ktian01\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        );
     }
 
     #[test]

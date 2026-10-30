@@ -364,7 +364,8 @@ fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
     // ShellExecuteW expands variables in the file path, but passes arguments
     // through unchanged. Shortcut arguments such as "%windir%\System32\virtmgmt.msc"
     // must be expanded here, matching how Explorer launches a .lnk.
-    let file_expanded = expand_environment(file);
+    // 索引路径来自 canonicalize，带 `\\?\`。CreateProcessWithTokenW 不接受这个前缀。
+    let file_expanded = dos_path(&expand_environment(file));
     let file = wide(&file_expanded);
     let args = wide(&expand_environment(args));
     let cwd = wide(&working_directory_for_launch(&file_expanded));
@@ -390,7 +391,8 @@ fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
 pub(crate) fn working_directory_for_launch(file: &str) -> String {
     use std::path::Path;
 
-    let path = Path::new(file);
+    let file = dos_path(file);
+    let path = Path::new(&file);
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
@@ -398,19 +400,20 @@ pub(crate) fn working_directory_for_launch(file: &str) -> String {
         if let Some(dir) = catalog::shortcut_working_directory(path) {
             let dir = expand_environment(&dir);
             if !dir.is_empty() {
-                return dir;
+                return dos_path(&dir);
             }
         }
         if let Some((target, _)) = catalog::resolve_shortcut_launch(path) {
             let target = expand_environment(&target);
             if let Some(parent) = Path::new(&target).parent().and_then(|dir| dir.to_str()) {
                 if !parent.is_empty() {
-                    return parent.to_string();
+                    return dos_path(parent);
                 }
             }
         }
     }
-    path.parent()
+    let dir = path
+        .parent()
         .and_then(|dir| dir.to_str())
         .filter(|dir| !dir.is_empty())
         .map(|dir| dir.to_string())
@@ -419,7 +422,19 @@ pub(crate) fn working_directory_for_launch(file: &str) -> String {
                 .ok()
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_else(|| ".".to_string())
-        })
+        });
+    dos_path(&dir)
+}
+
+/// `canonicalize` 写出的 `\\?\` 前缀。`CreateProcessWithTokenW` 不接受它。
+pub(crate) fn dos_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path.to_string();
+    };
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return format!(r"\\{unc}");
+    }
+    rest.to_string()
 }
 
 pub fn reveal_in_folder(path: &str) -> LaunchOutcome {
@@ -459,9 +474,9 @@ fn expand_environment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_shell_result, corner_diameter_px, expand_environment, launch_mode_from_ui,
-        round_blur_rect, shared_config_dir, working_directory_for_launch, LaunchMode,
-        LaunchOutcome,
+        classify_shell_result, corner_diameter_px, dos_path, expand_environment,
+        launch_mode_from_ui, round_blur_rect, shared_config_dir, working_directory_for_launch,
+        LaunchMode, LaunchOutcome,
     };
 
     #[test]
@@ -469,6 +484,30 @@ mod tests {
         assert_eq!(
             working_directory_for_launch(r"C:\Apps\MyTool\bin\app.exe"),
             r"C:\Apps\MyTool\bin"
+        );
+    }
+
+    #[test]
+    fn launch_working_directory_strips_extended_prefix() {
+        assert_eq!(
+            working_directory_for_launch(r"\\?\C:\Apps\MyTool\bin\app.exe"),
+            r"C:\Apps\MyTool\bin"
+        );
+    }
+
+    #[test]
+    fn dos_path_strips_extended_local_and_unc_prefixes() {
+        assert_eq!(
+            dos_path(r"\\?\C:\Users\ktian01\AppData\Local\Programs\Microsoft VS Code\Code.exe"),
+            r"C:\Users\ktian01\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        );
+        assert_eq!(
+            dos_path(r"\\?\UNC\server\share\app.exe"),
+            r"\\server\share\app.exe"
+        );
+        assert_eq!(
+            dos_path(r"C:\Windows\System32\notepad.exe"),
+            r"C:\Windows\System32\notepad.exe"
         );
     }
 

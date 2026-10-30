@@ -17,11 +17,34 @@ use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffe
 #[cfg(target_os = "macos")]
 mod macos_icons;
 
+/// 汉字回落字体。系统区域是英文时，DirectWrite 会把整个汉字脚本交给日文字体
+/// （Yu Gothic / MS Gothic）。那两套字体有「无法打开个用」，没有「这」「应」，
+/// 缺的字就会画成方框。简体界面改用微软雅黑。
+fn prefer_simplified_chinese_fallback() {
+    #[cfg(windows)]
+    {
+        use slint::fontique_011::fontique::{FallbackKey, Script};
+        let mut collection = slint::fontique_011::shared_collection();
+        let yahei = ["Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "SimSun"]
+            .into_iter()
+            .find_map(|name| collection.family_id(name));
+        let Some(yahei) = yahei else {
+            eprintln!("LunaSeek: 没有找到简体中文字体，界面缺字无法回落");
+            return;
+        };
+        let script = Script::from_bytes(*b"Hani");
+        if !collection.set_fallbacks(FallbackKey::new(script, None), std::iter::once(yahei)) {
+            eprintln!("LunaSeek: 无法把汉字回落字体设为微软雅黑");
+        }
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("skia-opengl".into())
         .select()?;
+    prefer_simplified_chinese_fallback();
 
     let ui = MainWindow::new()?;
     let shelf = Rc::new(CustomShelf::new()?);

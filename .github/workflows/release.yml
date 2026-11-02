@@ -1,4 +1,5 @@
-# 仅在 GitHub Release 发布时构建并上传各平台压缩包，不做 CI / 测试 / 其他任务。
+# GitHub Release 发布时构建各平台产物并上传到 Release assets。
+# Windows：Inno Setup 安装包 + Portable zip（仅 exe，解压即用）。
 name: Release
 
 on:
@@ -18,7 +19,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: lunaseek-windows-x86_64.zip
+            archive: lunaseek-windows-x86_64-portable.zip
+            setup: lunaseek-windows-x86_64-setup.exe
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: lunaseek-macos-aarch64.zip
@@ -61,13 +63,21 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p lunaseek --target ${{ matrix.target }}
 
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-inno-setup@v1
+
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VERSION: ${{ github.event.release.tag_name }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/lunaseek.exe" dist/lunaseek.exe
-          Compress-Archive -Path dist/lunaseek.exe -DestinationPath "${{ matrix.archive }}"
+          .\.github\scripts\package-windows.ps1 `
+            -Target "${{ matrix.target }}" `
+            -ZipArchive "${{ matrix.archive }}" `
+            -SetupExe "${{ matrix.setup }}" `
+            -Version "$env:VERSION"
 
       - name: Package macOS
         if: runner.os == 'macOS'
@@ -86,4 +96,10 @@ jobs:
       - name: Attach to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "${{ matrix.archive }}" --clobber
+        shell: bash
+        run: |
+          tag="${{ github.event.release.tag_name }}"
+          gh release upload "$tag" "${{ matrix.archive }}" --clobber
+          if [ -n "${{ matrix.setup }}" ]; then
+            gh release upload "$tag" "${{ matrix.setup }}" --clobber
+          fi

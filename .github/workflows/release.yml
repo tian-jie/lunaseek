@@ -65,7 +65,8 @@ jobs:
 
       - name: Install Inno Setup
         if: runner.os == 'Windows'
-        uses: ilammy/setup-inno-setup@v1
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
 
       - name: Package Windows
         if: runner.os == 'Windows'

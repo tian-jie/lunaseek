@@ -6,6 +6,7 @@ mod catalog;
 mod icons;
 mod launch_as_user;
 mod tray;
+mod tray_icon;
 mod usage;
 mod watch;
 

@@ -8,3 +8,4 @@ publish.workspace = true
 [target.'cfg(windows)'.dependencies]
 lunaseek-core = { workspace = true }
 windows = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }

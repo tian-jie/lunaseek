@@ -15,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
+use super::tray_icon;
+
 const TRAY_CALLBACK: u32 = WM_USER + 1;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_EXIT_ID: u32 = 1;
@@ -22,13 +24,16 @@ const MENU_EXIT_ID: u32 = 1;
 static ON_EXIT: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
 pub(crate) unsafe fn install_tray(hwnd: HWND) -> bool {
-    let icon = match LoadIconW(None, IDI_APPLICATION) {
-        Ok(icon) => icon,
-        Err(error) => {
+    let icon = tray_icon::tray_icon().unwrap_or_else(|| {
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_else(|error| {
             eprintln!("LunaSeek: 无法加载托盘图标：{error}");
-            return false;
-        }
-    };
+            Default::default()
+        })
+    });
+    if icon.is_invalid() {
+        eprintln!("LunaSeek: 无法加载托盘图标。");
+        return false;
+    }
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -64,6 +69,7 @@ pub(crate) unsafe fn remove_tray(hwnd: HWND) {
         ..Default::default()
     };
     let _ = Shell_NotifyIconW(NIM_DELETE, &mut data);
+    tray_icon::destroy_tray_icon();
 }
 
 unsafe extern "system" fn tray_wnd_proc(

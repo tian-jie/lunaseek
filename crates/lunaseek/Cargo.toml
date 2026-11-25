@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[build-dependencies]
+ico = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+winres = "0.1"
+
 [[bin]]
 name = "lunaseek"
 path = "src/main.rs"

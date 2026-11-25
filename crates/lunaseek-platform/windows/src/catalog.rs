@@ -7,10 +7,14 @@ use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, ERROR_MORE_DATA, ERROR_SUCCESS, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
-use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    WIN32_FIND_DATAW,
+};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    COINIT_MULTITHREADED, STGM,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -20,7 +24,12 @@ use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
+    SHGetKnownFolderItem, ShellLink, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING,
+};
 
 /// 把用户拖入的 `.exe` 或指向可执行文件的 `.lnk` 变成一条自定义程序。
 pub fn custom_app(path: &Path) -> Option<AppRecord> {
@@ -84,6 +93,21 @@ pub fn scan_installed_apps() -> Vec<AppRecord> {
     }
     for record in packaged_apps(session.as_ref().map(|user| user.sid.as_str())) {
         merged.insert(record.id.clone(), Candidate { depth: 0, record });
+    }
+    // PackageManager 在进程提权后常常枚举不到当前用户的商店应用。
+    // 开始菜单的 AppsFolder 和用户目录里的执行别名不依赖这个接口。
+    let aliases = execution_aliases(session.as_ref().map(|user| user.profile.as_path()));
+    for record in apps_folder_records(&aliases) {
+        merged
+            .entry(record.id.clone())
+            .and_modify(|existing| {
+                if existing.record.keys.exe_folded.is_empty() && !record.keys.exe_folded.is_empty()
+                {
+                    existing.record.keys = record.keys.clone();
+                    existing.record.subtitle = record.subtitle.clone();
+                }
+            })
+            .or_insert(Candidate { depth: 0, record });
     }
     let mut records: Vec<AppRecord> = merged.into_values().map(|item| item.record).collect();
     records.sort_by(|left, right| left.title.cmp(&right.title));
@@ -553,6 +577,225 @@ fn xml_attribute_values<'a>(manifest: &'a str, attribute: &str) -> Vec<&'a str> 
     values
 }
 
+fn apps_folder_records(aliases: &HashMap<String, Vec<String>>) -> Vec<AppRecord> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let folder =
+        unsafe { SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) };
+    let folder = match folder {
+        Ok(folder) => folder,
+        Err(error) => {
+            eprintln!("LunaSeek: 无法打开应用列表：{error}");
+            return Vec::new();
+        }
+    };
+    let enumerator = unsafe { folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) };
+    let enumerator = match enumerator {
+        Ok(enumerator) => enumerator,
+        Err(error) => {
+            eprintln!("LunaSeek: 无法枚举应用列表：{error}");
+            return Vec::new();
+        }
+    };
+    let mut records = Vec::new();
+    loop {
+        let mut item = [None];
+        let mut fetched = 0u32;
+        let next = unsafe { enumerator.Next(&mut item, Some(&mut fetched)) };
+        if next.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = item[0].take() else {
+            continue;
+        };
+        let Some(record) = apps_folder_record(&item, aliases) else {
+            continue;
+        };
+        records.push(record);
+    }
+    records
+}
+
+fn apps_folder_record(
+    item: &IShellItem,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Option<AppRecord> {
+    let title = shell_display_name(item, SIGDN_NORMALDISPLAY)?;
+    if title.starts_with("@{") || should_skip_name(&title) {
+        return None;
+    }
+    let aumid = shell_display_name(item, SIGDN_PARENTRELATIVEPARSING)?;
+    if !aumid.contains('!') {
+        return None;
+    }
+    let alias_names = aliases
+        .get(&aumid.to_ascii_lowercase())
+        .cloned()
+        .unwrap_or_default();
+    app_record(title, aumid, alias_names)
+}
+
+fn app_record(title: String, aumid: String, aliases: Vec<String>) -> Option<AppRecord> {
+    if title.is_empty() || aumid.is_empty() {
+        return None;
+    }
+    let subtitle = if let Some(alias) = aliases.first() {
+        alias.clone()
+    } else {
+        aumid.split('!').next().unwrap_or(&aumid).to_string()
+    };
+    Some(AppRecord {
+        id: AppId(format!("pkg:{aumid}")),
+        title: title.clone(),
+        keys: keys_from_names(&title, &aliases.join(" ")),
+        subtitle,
+        launch_file: "explorer.exe".to_string(),
+        launch_args: format!("shell:AppsFolder\\{aumid}"),
+        can_elevate: false,
+    })
+}
+
+fn shell_display_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
+    unsafe {
+        let name = item.GetDisplayName(kind).ok()?;
+        let text = name.to_string().ok();
+        CoTaskMemFree(Some(name.as_ptr().cast()));
+        text.map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    }
+}
+
+/// 用户目录 `WindowsApps` 里的执行别名。重解析数据带有应用用户模型 ID，
+/// 提权进程读不到包清单时仍能让 `mspaint` 搜到画图。
+fn execution_aliases(profile: Option<&Path>) -> HashMap<String, Vec<String>> {
+    let mut aliases = HashMap::new();
+    let Some(dir) = windows_apps_dir(profile) else {
+        return aliases;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return aliases;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let Some(aumid) = execution_alias_aumid(&path) else {
+            continue;
+        };
+        let names = aliases
+            .entry(aumid.to_ascii_lowercase())
+            .or_insert_with(Vec::new);
+        if !names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            names.push(name);
+        }
+    }
+    aliases
+}
+
+fn windows_apps_dir(profile: Option<&Path>) -> Option<PathBuf> {
+    if let Some(profile) = profile {
+        let dir = profile.join(r"AppData\Local\Microsoft\WindowsApps");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|dir| dir.join(r"Microsoft\WindowsApps"))
+        .filter(|dir| dir.is_dir())
+}
+
+fn execution_alias_aumid(path: &Path) -> Option<String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .ok()?
+    };
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut returned = 0u32;
+    let read = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            None,
+            0,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+    }
+    read.ok()?;
+    let header = returned as usize;
+    let bytes = &buffer[..header.min(buffer.len())];
+    if bytes.len() < 8 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let length = u16::from_le_bytes(bytes[4..6].try_into().ok()?) as usize;
+    let end = (8 + length).min(bytes.len());
+    utf16_strings(&bytes[8..end])
+        .into_iter()
+        .find(|text| text.contains('!'))
+}
+
+fn utf16_strings(payload: &[u8]) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut units = Vec::new();
+    let mut index = 0;
+    while index + 1 < payload.len() {
+        let unit = u16::from_le_bytes([payload[index], payload[index + 1]]);
+        index += 2;
+        if unit == 0 {
+            if !units.is_empty() {
+                if let Ok(text) = String::from_utf16(&units) {
+                    strings.push(text);
+                }
+                units.clear();
+            }
+            continue;
+        }
+        units.push(unit);
+    }
+    strings
+}
+
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
 fn should_skip_name(name: &str) -> bool {
     let folded = name.to_lowercase();
     const PREFIXES: &[&str] = &["卸载", "uninstall"];
@@ -686,6 +929,48 @@ mod tests {
                     || std::path::Path::new(&app.launch_file).is_file()
             }),
             "失效的快捷方式还留在索引里"
+        );
+        let snapshot = lunaseek_core::Snapshot {
+            records: apps.clone(),
+        };
+        for (query, title) in [
+            ("notepad", "Notepad"),
+            ("paint", "Paint"),
+            ("mspaint", "Paint"),
+        ] {
+            let hits =
+                lunaseek_core::search(&snapshot, &std::collections::HashMap::new(), query, 1, 0);
+            let found = hits.first().and_then(|hit| {
+                apps.iter()
+                    .find(|app| app.id == hit.id)
+                    .map(|app| app.title.as_str())
+            });
+            assert_eq!(found, Some(title), "{query} 的第一条结果不对");
+        }
+    }
+
+    #[test]
+    fn apps_folder_lists_notepad_without_package_manager() {
+        let aliases = super::execution_aliases(None);
+        let notepad = aliases
+            .iter()
+            .find(|(aumid, _)| aumid.to_ascii_lowercase().contains("windowsnotepad"));
+        let (aumid, names) = notepad.expect("记事本的执行别名没有解析出来");
+        assert!(names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("notepad.exe")));
+        let apps = super::apps_folder_records(&aliases);
+        assert!(
+            apps.iter().any(|app| {
+                app.id.0.eq_ignore_ascii_case(&format!("pkg:{aumid}"))
+                    && app.keys.exe_folded.contains("notepad")
+            }),
+            "应用列表里没有记事本"
+        );
+        assert!(
+            apps.iter()
+                .any(|app| app.keys.exe_folded.contains("mspaint")),
+            "应用列表里的画图不能用 mspaint 搜到"
         );
     }
 

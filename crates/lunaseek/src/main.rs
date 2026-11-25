@@ -4,10 +4,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod custom_store;
+mod history_store;
 
 use lunaseek_core::{AppId, AppRecord, Snapshot, MAX_SEARCH_RESULTS};
 use lunaseek_ui::{CustomRow, CustomShelf, MainWindow, ResultRow};
@@ -25,9 +26,14 @@ fn prefer_simplified_chinese_fallback() {
     {
         use slint::fontique_011::fontique::{FallbackKey, Script};
         let mut collection = slint::fontique_011::shared_collection();
-        let yahei = ["Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "SimSun"]
-            .into_iter()
-            .find_map(|name| collection.family_id(name));
+        let yahei = [
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "DengXian",
+            "SimSun",
+        ]
+        .into_iter()
+        .find_map(|name| collection.family_id(name));
         let Some(yahei) = yahei else {
             eprintln!("LunaSeek: 没有找到简体中文字体，界面缺字无法回落");
             return;
@@ -58,7 +64,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let icons: IconMap = Arc::new(Mutex::new(HashMap::new()));
     let indexing = Arc::new(AtomicBool::new(true));
-    let history = HashMap::new();
+    let history = Arc::new(Mutex::new(HashMap::new()));
     let shown_hits = Rc::new(RefCell::new(Vec::<AppRecord>::new()));
     let custom = Arc::new(Mutex::new(custom_store::load()));
     {
@@ -89,7 +95,7 @@ fn main() -> Result<(), slint::PlatformError> {
         snapshot.clone(),
         icons.clone(),
         indexing.clone(),
-        history,
+        history.clone(),
         shown_hits.clone(),
         custom.clone(),
         shelf.clone(),
@@ -100,6 +106,7 @@ fn main() -> Result<(), slint::PlatformError> {
         icons.clone(),
         indexing,
         custom.clone(),
+        history.clone(),
     )?;
     bind_window(
         &ui,
@@ -109,6 +116,7 @@ fn main() -> Result<(), slint::PlatformError> {
         snapshot,
         icons,
         custom,
+        history,
     );
     let hotkey_ui = ui.as_weak();
     let _hotkey = start_hotkey(move || {
@@ -168,8 +176,73 @@ struct QueryCache {
     images: HashMap<String, CachedImage>,
 }
 
+struct ScanWake {
+    flag: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl ScanWake {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn request(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|poison| {
+            eprintln!("LunaSeek: 索引刷新锁已损坏，正在恢复");
+            poison.into_inner()
+        });
+        self.flag.store(true, Ordering::Release);
+        self.cvar.notify_one();
+    }
+
+    /// 等到有刷新请求，或超过 `timeout`。返回 true 表示期间有请求。
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut guard = self.lock.lock().unwrap_or_else(|poison| {
+            eprintln!("LunaSeek: 索引刷新锁已损坏，正在恢复");
+            poison.into_inner()
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.flag.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, status) = self
+                .cvar
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poison| {
+                    eprintln!("LunaSeek: 索引刷新锁已损坏，正在恢复");
+                    poison.into_inner()
+                });
+            guard = next;
+            if status.timed_out() && !self.flag.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+        }
+    }
+
+    /// 空闲 `idle` 后返回；如果提前收到请求，再等连续 `quiet` 的静默期，避免安装过程中扫到半个快捷方式。
+    fn wait_for_quiet(&self, idle: Duration, quiet: Duration) {
+        if !self.wait_timeout(idle) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) && self.wait_timeout(quiet) {}
+    }
+}
+
 #[derive(Clone)]
 struct CatalogRefresh {
+    #[cfg(windows)]
+    request: Arc<ScanWake>,
     #[cfg(target_os = "macos")]
     handle: lunaseek_platform_macos::CatalogRefresh,
     #[cfg(test)]
@@ -180,6 +253,8 @@ impl CatalogRefresh {
     fn request_scan(&self) {
         #[cfg(test)]
         self.requests.fetch_add(1, Ordering::Relaxed);
+        #[cfg(windows)]
+        self.request.request();
         #[cfg(target_os = "macos")]
         if let Err(error) = self.handle.request_scan() {
             eprintln!("LunaSeek: 无法请求应用索引刷新：{error}");
@@ -192,7 +267,7 @@ fn bind_query(
     snapshot: Arc<Mutex<Snapshot>>,
     icons: IconMap,
     indexing: Arc<AtomicBool>,
-    history: HashMap<AppId, lunaseek_core::HistoryScore>,
+    history: Arc<Mutex<HashMap<AppId, lunaseek_core::HistoryScore>>>,
     shown_hits: Rc<RefCell<Vec<AppRecord>>>,
     custom: Arc<Mutex<Vec<AppRecord>>>,
     shelf: Rc<CustomShelf>,
@@ -208,6 +283,13 @@ fn bind_query(
         let Some(ui) = weak.upgrade() else {
             return;
         };
+        let history_scores = history
+            .lock()
+            .unwrap_or_else(|poison| {
+                eprintln!("LunaSeek: 使用频率锁已损坏，正在恢复");
+                poison.into_inner()
+            })
+            .clone();
         {
             let snapshot = snapshot.lock().unwrap_or_else(|poison| {
                 eprintln!("LunaSeek: 应用索引锁已损坏，正在恢复快照");
@@ -226,7 +308,7 @@ fn bind_query(
                 &snapshot,
                 &icons,
                 indexing.load(Ordering::Relaxed),
-                &history,
+                &history_scores,
                 &shown_hits,
                 &custom_records,
                 &text,
@@ -408,9 +490,14 @@ fn start_catalog(
     icons: IconMap,
     indexing: Arc<AtomicBool>,
     custom: Arc<Mutex<Vec<AppRecord>>>,
+    history: Arc<Mutex<HashMap<AppId, lunaseek_core::HistoryScore>>>,
 ) -> Result<CatalogRefresh, slint::PlatformError> {
     #[cfg(target_os = "macos")]
     let (handle, requests) = lunaseek_platform_macos::catalog_requests();
+    #[cfg(windows)]
+    let request = Arc::new(ScanWake::new());
+    #[cfg(windows)]
+    let thread_request = Arc::clone(&request);
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = icons;
     std::thread::Builder::new()
@@ -421,12 +508,16 @@ fn start_catalog(
             #[cfg(target_os = "macos")]
             let error_indexing = indexing.clone();
             let publish = move |records: Vec<AppRecord>| {
-                let custom_records = custom.lock().unwrap_or_else(|poison| {
-                    eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
-                    poison.into_inner()
-                });
-                let records = lunaseek_core::merge_installed(records, &custom_records);
-                drop(custom_records);
+                let fresh_custom = custom_store::load();
+                {
+                    let mut custom_records = custom.lock().unwrap_or_else(|poison| {
+                        eprintln!("LunaSeek: 自定义程序锁已损坏，正在恢复");
+                        poison.into_inner()
+                    });
+                    *custom_records = fresh_custom.clone();
+                }
+                let records = lunaseek_core::merge_installed(records, &fresh_custom);
+                refresh_history(&history, &records);
                 #[cfg(target_os = "macos")]
                 let ids: std::collections::HashSet<_> =
                     records.iter().map(|record| record.id.0.clone()).collect();
@@ -445,11 +536,7 @@ fn start_catalog(
                     .retain(|id, _| ids.contains(id));
                 #[cfg(windows)]
                 {
-                    let loaded = load_app_icons(&icon_records);
-                    *icons.lock().unwrap_or_else(|poison| {
-                        eprintln!("LunaSeek: 应用图标锁已损坏，正在恢复");
-                        poison.into_inner()
-                    }) = loaded;
+                    store_icons(&icons, &icon_records);
                     let weak = weak.clone();
                     if let Err(error) =
                         slint::invoke_from_event_loop(move || refresh_current_query(&weak))
@@ -472,16 +559,85 @@ fn start_catalog(
                     eprintln!("LunaSeek: 无法显示索引错误：{error}");
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                let wake = Arc::clone(&thread_request);
+                lunaseek_platform_windows::watch_start_menu(move || wake.request());
+                loop {
+                    // 界面还没起来时刷新可能投递失败。快照已经换过，搜索仍读新索引，线程不能因此退出。
+                    let _ = publish(installed_apps());
+                    thread_request
+                        .wait_for_quiet(Duration::from_secs(60), Duration::from_millis(300));
+                }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             publish(installed_apps());
         })
         .map_err(|error| slint::PlatformError::Other(format!("无法启动应用索引线程：{error}")))?;
     Ok(CatalogRefresh {
+        #[cfg(windows)]
+        request,
         #[cfg(target_os = "macos")]
         handle,
         #[cfg(test)]
         requests: Default::default(),
     })
+}
+
+fn refresh_history(
+    history: &Mutex<HashMap<AppId, lunaseek_core::HistoryScore>>,
+    records: &[AppRecord],
+) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    #[cfg(windows)]
+    let marks = lunaseek_platform_windows::usage_marks();
+    #[cfg(not(windows))]
+    let marks = Vec::new();
+    let mut scores = lunaseek_core::history_from_usage(records, &marks);
+    for (id, local) in history_store::recent_scores(now) {
+        let entry = scores.entry(id).or_insert(lunaseek_core::HistoryScore {
+            launches_30d: 0,
+            last_launched_ms: 0,
+        });
+        entry.launches_30d = entry.launches_30d.saturating_add(local.launches_30d);
+        entry.last_launched_ms = entry.last_launched_ms.max(local.last_launched_ms);
+    }
+    *history.lock().unwrap_or_else(|poison| {
+        eprintln!("LunaSeek: 使用频率锁已损坏，正在恢复");
+        poison.into_inner()
+    }) = scores;
+}
+
+#[cfg(windows)]
+fn store_icons(icons: &IconMap, records: &[AppRecord]) {
+    let live: std::collections::HashSet<String> =
+        records.iter().map(|record| record.id.0.clone()).collect();
+    let missing = {
+        let mut cache = icons.lock().unwrap_or_else(|poison| {
+            eprintln!("LunaSeek: 应用图标锁已损坏，正在恢复");
+            poison.into_inner()
+        });
+        cache.retain(|id, _| live.contains(id));
+        records
+            .iter()
+            .filter(|record| !cache.contains_key(&record.id.0))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let loaded = load_app_icons(&missing);
+    icons
+        .lock()
+        .unwrap_or_else(|poison| {
+            eprintln!("LunaSeek: 应用图标锁已损坏，正在恢复");
+            poison.into_inner()
+        })
+        .extend(loaded);
 }
 
 fn publish_catalog(
@@ -675,6 +831,7 @@ fn bind_window(
     snapshot: Arc<Mutex<Snapshot>>,
     icons: IconMap,
     custom: Arc<Mutex<Vec<AppRecord>>>,
+    history: Arc<Mutex<HashMap<AppId, lunaseek_core::HistoryScore>>>,
 ) {
     let dismiss_ui = ui.as_weak();
     ui.on_dismiss(move || {
@@ -685,6 +842,7 @@ fn bind_window(
     let activate_ui = ui.as_weak();
     let activate_hits = shown_hits.clone();
     let activate_catalog = catalog.clone();
+    let activate_history = history.clone();
     ui.on_activate(move |index, launch_mode| {
         let Some(ui) = activate_ui.upgrade() else {
             return;
@@ -693,7 +851,13 @@ fn bind_window(
         let Some(record) = record else {
             return;
         };
-        open_selected(&ui, &record, launch_mode, &activate_catalog);
+        open_selected(
+            &ui,
+            &record,
+            launch_mode,
+            &activate_catalog,
+            &activate_history,
+        );
     });
     let folder_ui = ui.as_weak();
     let folder_catalog = catalog.clone();
@@ -742,6 +906,7 @@ fn bind_window(
     let custom_activate_ui = ui.as_weak();
     let custom_activate = custom.clone();
     let custom_activate_catalog = catalog.clone();
+    let custom_activate_history = history.clone();
     let activate_shelf = shelf.clone();
     activate_shelf.on_activate_custom(move |index| {
         let Some(ui) = custom_activate_ui.upgrade() else {
@@ -758,7 +923,13 @@ fn bind_window(
         let Some(record) = record else {
             return;
         };
-        open_selected(&ui, &record, 0, &custom_activate_catalog);
+        open_selected(
+            &ui,
+            &record,
+            0,
+            &custom_activate_catalog,
+            &custom_activate_history,
+        );
     });
     let remove_ui = ui.as_weak();
     let remove_custom = custom.clone();
@@ -786,13 +957,7 @@ fn bind_window(
         let Some(path) = pick_program_file(&browse_shelf) else {
             return;
         };
-        accept_dropped(
-            &ui,
-            &browse_snapshot,
-            &browse_custom,
-            &browse_icons,
-            &path,
-        );
+        accept_dropped(&ui, &browse_snapshot, &browse_custom, &browse_icons, &path);
     });
     let dismiss_shelf_ui = ui.as_weak();
     let dismiss_shelf = shelf.clone();
@@ -1010,7 +1175,13 @@ fn hide_launcher_when_unfocused(custom_open: bool) -> bool {
     !custom_open
 }
 
-fn open_selected(ui: &MainWindow, record: &AppRecord, launch_mode: i32, catalog: &CatalogRefresh) {
+fn open_selected(
+    ui: &MainWindow,
+    record: &AppRecord,
+    launch_mode: i32,
+    catalog: &CatalogRefresh,
+    history: &Arc<Mutex<HashMap<AppId, lunaseek_core::HistoryScore>>>,
+) {
     let elevated = launch_mode == 2;
     if elevated && !record.can_elevate {
         ui.set_notice("无法以管理员运行".into());
@@ -1018,12 +1189,17 @@ fn open_selected(ui: &MainWindow, record: &AppRecord, launch_mode: i32, catalog:
     }
     let file = record.launch_file.clone();
     let args = record.launch_args.clone();
+    let app_id = record.id.clone();
     let query = ui.get_query().to_string();
     let selected = ui.get_selected();
     let weak = ui.as_weak();
     let catalog = catalog.clone();
+    let history = history.clone();
     std::thread::spawn(move || {
         let outcome = launch_app(&file, &args, launch_mode);
+        if outcome == LaunchReport::Started {
+            note_launch(&history, &app_id);
+        }
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -1046,6 +1222,27 @@ fn open_selected(ui: &MainWindow, record: &AppRecord, launch_mode: i32, catalog:
     hide_launcher(ui);
 }
 
+fn note_launch(history: &Mutex<HashMap<AppId, lunaseek_core::HistoryScore>>, id: &AppId) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let mut scores = history.lock().unwrap_or_else(|poison| {
+        eprintln!("LunaSeek: 使用频率锁已损坏，正在恢复");
+        poison.into_inner()
+    });
+    history_store::append(&id.0, now);
+    let entry = scores
+        .entry(id.clone())
+        .or_insert(lunaseek_core::HistoryScore {
+            launches_30d: 0,
+            last_launched_ms: 0,
+        });
+    entry.launches_30d = entry.launches_30d.saturating_add(1);
+    entry.last_launched_ms = now;
+}
+
+#[derive(PartialEq, Eq)]
 enum LaunchReport {
     Started,
     Cancelled,
@@ -1441,7 +1638,7 @@ pub(crate) fn verify_live_index_updates(ui: &MainWindow) -> std::thread::JoinHan
         snapshot.clone(),
         Arc::new(Mutex::new(HashMap::new())),
         indexing.clone(),
-        HashMap::new(),
+        Arc::new(Mutex::new(HashMap::new())),
         Rc::new(RefCell::new(Vec::new())),
         Arc::new(Mutex::new(Vec::new())),
         Rc::new(CustomShelf::new().unwrap()),
@@ -1580,7 +1777,9 @@ mod focus_hide_tests {
 
     use slint::ComponentHandle;
 
-    use super::{hide_launcher_when_unfocused, show_launcher, CatalogRefresh, MainWindow};
+    use super::{
+        hide_launcher_when_unfocused, show_launcher, CatalogRefresh, MainWindow, ScanWake,
+    };
 
     #[test]
     fn open_custom_window_stays_up_when_another_app_is_clicked() {
@@ -1600,7 +1799,12 @@ mod focus_hide_tests {
                 requests: Arc::new(AtomicUsize::new(0)),
             }
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let catalog = CatalogRefresh {
+            request: Arc::new(ScanWake::new()),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let catalog = CatalogRefresh {
             requests: Arc::new(AtomicUsize::new(0)),
         };

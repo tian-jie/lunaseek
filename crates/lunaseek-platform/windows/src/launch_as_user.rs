@@ -3,20 +3,18 @@
 use std::ffi::c_void;
 use std::path::Path;
 
-use windows::core::{PWSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, LUID};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, LUID};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW,
-    PSID, SE_DEBUG_NAME, SE_IMPERSONATE_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
-    TokenElevation, TokenLinkedToken, TokenPrimary, TokenUser, TOKEN_ADJUST_DEFAULT,
+    SecurityImpersonation, TokenElevation, TokenLinkedToken, TokenPrimary, TokenUser, PSID,
+    SE_DEBUG_NAME, SE_IMPERSONATE_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_DEFAULT,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
     TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -25,6 +23,7 @@ use windows::Win32::System::Threading::{
     CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
     PROCESS_QUERY_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::catalog::{interactive_login_sid, resolve_shortcut_launch};
 use crate::{expand_environment, wide, LaunchOutcome};
@@ -65,11 +64,8 @@ pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
     let elevated = process_is_elevated();
     let process_sid = current_process_user_sid();
     let session_sid = interactive_login_sid();
-    let strategy = choose_login_launch_strategy(
-        elevated,
-        process_sid.as_deref(),
-        session_sid.as_deref(),
-    );
+    let strategy =
+        choose_login_launch_strategy(elevated, process_sid.as_deref(), session_sid.as_deref());
     match strategy {
         LoginLaunchStrategy::ShellOpen => crate::shell_execute_open(file, args),
         LoginLaunchStrategy::LinkedToken => {
@@ -78,11 +74,8 @@ pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
             let session = session_sid.clone();
             launch_with_token(
                 || {
-                    linked_login_token().or_else(|| {
-                        session
-                            .as_deref()
-                            .and_then(|sid| explorer_login_token(sid))
-                    })
+                    linked_login_token()
+                        .or_else(|| session.as_deref().and_then(|sid| explorer_login_token(sid)))
                 },
                 launch_target,
                 &file,
@@ -96,7 +89,12 @@ pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
             };
             let launch_target = file;
             let (file, args) = resolve_for_token_launch(file, args);
-            launch_with_token(|| explorer_login_token(&session), launch_target, &file, &args)
+            launch_with_token(
+                || explorer_login_token(&session),
+                launch_target,
+                &file,
+                &args,
+            )
         }
     }
 }
@@ -121,10 +119,7 @@ fn resolve_for_token_launch(file: &str, args: &str) -> (String, String) {
         }
         return (expand_environment(file), expand_environment(args));
     }
-    (
-        expand_environment(file),
-        expand_environment(args),
-    )
+    (expand_environment(file), expand_environment(args))
 }
 
 fn launch_with_token(
@@ -148,8 +143,12 @@ fn linked_login_token() -> Option<HANDLE> {
     enable_privilege(SE_IMPERSONATE_NAME)?;
     unsafe {
         let mut process_token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut process_token)
-            .ok()?;
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut process_token,
+        )
+        .ok()?;
         let linked = read_linked_token(process_token)?;
         let _ = CloseHandle(process_token);
         let primary = duplicate_primary_token(linked)?;
@@ -262,7 +261,10 @@ fn find_session_explorer_pid(session_sid: &str) -> Option<u32> {
 }
 
 fn is_explorer_exe(name: &[u16; 260]) -> bool {
-    let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    let end = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
     let text = String::from_utf16_lossy(&name[..end]);
     text.eq_ignore_ascii_case("explorer.exe")
 }
@@ -470,8 +472,8 @@ fn command_line(file: &str, args: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_login_launch_strategy, login_token_missing_is_failure, resolve_executable_for_launch,
-        LoginLaunchStrategy,
+        choose_login_launch_strategy, login_token_missing_is_failure,
+        resolve_executable_for_launch, LoginLaunchStrategy,
     };
 
     #[test]
@@ -529,8 +531,14 @@ mod tests {
 
     #[test]
     fn token_launch_strategies_fail_without_token() {
-        assert!(login_token_missing_is_failure(LoginLaunchStrategy::LinkedToken));
-        assert!(login_token_missing_is_failure(LoginLaunchStrategy::ExplorerToken));
-        assert!(!login_token_missing_is_failure(LoginLaunchStrategy::ShellOpen));
+        assert!(login_token_missing_is_failure(
+            LoginLaunchStrategy::LinkedToken
+        ));
+        assert!(login_token_missing_is_failure(
+            LoginLaunchStrategy::ExplorerToken
+        ));
+        assert!(!login_token_missing_is_failure(
+            LoginLaunchStrategy::ShellOpen
+        ));
     }
 }

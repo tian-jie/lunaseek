@@ -10,7 +10,7 @@ use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    STGM,
+    COINIT_MULTITHREADED, STGM,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -127,6 +127,29 @@ fn start_menu_roots_for(
         roots.push(app_data.join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     roots
+}
+
+/// 监视开始菜单。快捷方式新增或删除时调用 `on_change`，由索引线程去抖后重扫。
+pub fn watch_start_menu(on_change: impl Fn() + Send + Sync + 'static) {
+    let on_change = std::sync::Arc::new(on_change);
+    let roots: Vec<PathBuf> = start_menu_roots(session_login_user().as_ref())
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect();
+    if roots.is_empty() {
+        eprintln!("LunaSeek: 没有可监视的开始菜单目录，改为每 60 秒重新扫描");
+        return;
+    }
+    for root in roots {
+        let on_change = std::sync::Arc::clone(&on_change);
+        let path = root.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("lunaseek-start-menu".into())
+            .spawn(move || crate::watch::watch_directory(&path, move || on_change()))
+        {
+            eprintln!("LunaSeek: 无法监视 {}：{error}", root.display());
+        }
+    }
 }
 
 /// 交互会话登录用户的 SID 字符串，供启动身份判断复用。
@@ -316,10 +339,11 @@ fn shortcut_record(path: &Path) -> Option<AppRecord> {
         return None;
     }
     let resolved = resolve_shortcut(path)?;
-    if should_skip_target(&resolved.file) {
+    let target = crate::expand_environment(&resolved.file);
+    if !resolved_target_is_runnable(&target) {
         return None;
     }
-    let launch_file = normalize_resolved_launch_path(&resolved.file);
+    let launch_file = normalize_resolved_launch_path(&target);
     let executable = Path::new(&launch_file)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -342,10 +366,13 @@ fn shortcut_record(path: &Path) -> Option<AppRecord> {
 
 fn normalize_resolved_launch_path(file: &str) -> String {
     let path = Path::new(file);
-    path.canonicalize()
+    let normalized = path
+        .canonicalize()
         .or_else(|_| std::path::absolute(path))
         .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| file.to_string())
+        .unwrap_or_else(|_| file.to_string());
+    // canonicalize 会写出 `\\?\`。图标和启动接口都不接受这个前缀。
+    crate::dos_path(&normalized)
 }
 
 struct Resolved {
@@ -385,13 +412,41 @@ fn package_query_sid(session_sid: Option<&str>) -> String {
 
 fn packaged_apps(session_sid: Option<&str>) -> Vec<AppRecord> {
     let sid = package_query_sid(session_sid);
-    let packages = windows::Management::Deployment::PackageManager::new().ok();
-    let Some(manager) = packages else {
+    // PackageManager 必须在 MTA 上调用。索引线程为了读快捷方式已经进了 STA。
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("lunaseek-packages".into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let _ = sender.send(packaged_apps_in_this_apartment(&sid));
+        });
+    if spawned.is_err() {
+        eprintln!("LunaSeek: 无法启动打包应用枚举线程");
         return Vec::new();
+    }
+    receiver.recv().unwrap_or_default()
+}
+
+fn packaged_apps_in_this_apartment(sid: &str) -> Vec<AppRecord> {
+    let manager = match windows::Management::Deployment::PackageManager::new() {
+        Ok(manager) => manager,
+        Err(error) => {
+            eprintln!("LunaSeek: 无法创建打包应用管理器：{error}");
+            return Vec::new();
+        }
     };
-    let found = match manager.FindPackagesByUserSecurityId(&windows::core::HSTRING::from(sid)) {
+    let user = windows::core::HSTRING::from(sid);
+    let found = match manager.FindPackagesByUserSecurityIdWithPackageTypes(
+        &user,
+        windows::Management::Deployment::PackageTypes::Main,
+    ) {
         Ok(found) => found,
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            eprintln!("LunaSeek: 无法枚举当前用户的打包应用：{error}");
+            return Vec::new();
+        }
     };
     let mut records = Vec::new();
     for package in found {
@@ -400,7 +455,7 @@ fn packaged_apps(session_sid: Option<&str>) -> Vec<AppRecord> {
             Err(_) => continue,
         };
         for entry in entries {
-            let Some(record) = packaged_record(&entry) else {
+            let Some(record) = packaged_record(&package, &entry) else {
                 continue;
             };
             records.push(record);
@@ -409,7 +464,10 @@ fn packaged_apps(session_sid: Option<&str>) -> Vec<AppRecord> {
     records
 }
 
-fn packaged_record(entry: &windows::ApplicationModel::Core::AppListEntry) -> Option<AppRecord> {
+fn packaged_record(
+    package: &windows::ApplicationModel::Package,
+    entry: &windows::ApplicationModel::Core::AppListEntry,
+) -> Option<AppRecord> {
     let title = entry.DisplayInfo().ok()?.DisplayName().ok()?.to_string();
     if title.is_empty() || should_skip_name(&title) {
         return None;
@@ -418,15 +476,81 @@ fn packaged_record(entry: &windows::ApplicationModel::Core::AppListEntry) -> Opt
     if aumid.is_empty() {
         return None;
     }
+    let aliases = package_execution_aliases(package);
+    let subtitle = if let Some(alias) = aliases.first() {
+        alias.clone()
+    } else {
+        package
+            .Id()
+            .ok()
+            .and_then(|id| id.FamilyName().ok())
+            .map(|name| name.to_string())
+            .unwrap_or_default()
+    };
     Some(AppRecord {
         id: AppId(format!("pkg:{aumid}")),
         title: title.clone(),
-        keys: keys_from_names(&title, ""),
-        subtitle: String::new(),
+        keys: keys_from_names(&title, &aliases.join(" ")),
+        subtitle,
         launch_file: "explorer.exe".to_string(),
         launch_args: format!("shell:AppsFolder\\{aumid}"),
         can_elevate: false,
     })
+}
+
+fn package_execution_aliases(package: &windows::ApplicationModel::Package) -> Vec<String> {
+    let Ok(installed) = package.InstalledPath() else {
+        return Vec::new();
+    };
+    let manifest = Path::new(&installed.to_string()).join("AppxManifest.xml");
+    let Ok(text) = std::fs::read_to_string(manifest) else {
+        return Vec::new();
+    };
+    aliases_from_manifest(&text)
+}
+
+/// 从清单里取出用户会敲的程序名，例如 Paint 的 `mspaint.exe`。
+fn aliases_from_manifest(manifest: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for value in xml_attribute_values(manifest, "Alias") {
+        push_alias(&mut aliases, &value);
+    }
+    for value in xml_attribute_values(manifest, "Executable") {
+        push_alias(&mut aliases, &value);
+    }
+    aliases
+}
+
+fn push_alias(aliases: &mut Vec<String>, value: &str) {
+    let name = Path::new(value)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| value.to_string());
+    if name.is_empty() || !name.to_ascii_lowercase().ends_with(".exe") {
+        return;
+    }
+    if aliases
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&name))
+    {
+        return;
+    }
+    aliases.push(name);
+}
+
+fn xml_attribute_values<'a>(manifest: &'a str, attribute: &str) -> Vec<&'a str> {
+    let needle = format!("{attribute}=\"");
+    let mut values = Vec::new();
+    let mut rest = manifest;
+    while let Some(index) = rest.find(&needle) {
+        rest = &rest[index + needle.len()..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        values.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+    values
 }
 
 fn should_skip_name(name: &str) -> bool {
@@ -435,6 +559,10 @@ fn should_skip_name(name: &str) -> bool {
     PREFIXES
         .iter()
         .any(|prefix| folded.starts_with(&prefix.to_lowercase()))
+}
+
+fn resolved_target_is_runnable(file: &str) -> bool {
+    !should_skip_target(file) && Path::new(file).is_file()
 }
 
 fn should_skip_target(file: &str) -> bool {
@@ -469,7 +597,9 @@ fn string_from_wide(buffer: &[u16]) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{should_skip_name, should_skip_target};
+    use super::{
+        aliases_from_manifest, resolved_target_is_runnable, should_skip_name, should_skip_target,
+    };
 
     #[test]
     fn skips_uninstallers_and_keeps_programs() {
@@ -479,10 +609,84 @@ mod tests {
     }
 
     #[test]
+    fn vis_query_follows_usage_on_this_machine() {
+        let apps = super::scan_installed_apps();
+        let marks = crate::usage_marks();
+        let history = lunaseek_core::history_from_usage(&apps, &marks);
+        let snapshot = lunaseek_core::Snapshot { records: apps };
+        let hits = lunaseek_core::search(&snapshot, &history, "vis", 8, 0);
+        let titles: Vec<&str> = hits
+            .iter()
+            .filter_map(|hit| {
+                snapshot
+                    .records
+                    .iter()
+                    .find(|record| record.id == hit.id)
+                    .map(|record| record.title.as_str())
+            })
+            .collect();
+        let code = titles
+            .iter()
+            .position(|title| *title == "Visual Studio Code");
+        let blend = titles
+            .iter()
+            .position(|title| *title == "Blend for Visual Studio");
+        if let (Some(code), Some(blend)) = (code, blend) {
+            assert!(
+                code < blend,
+                "常用的 Visual Studio Code 应该排在 Blend 前面: {titles:?}"
+            );
+        }
+    }
+
+    #[test]
     fn scans_this_machine() {
         let apps = super::scan_installed_apps();
         assert!(apps.len() > 5, "索引结果太少: {}", apps.len());
         assert!(apps.iter().any(|app| app.id.0.starts_with("win32:")));
+        let windows_apps = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+        let Some(windows_apps) = windows_apps else {
+            return;
+        };
+        let windows_apps = windows_apps.join(r"Microsoft\WindowsApps");
+        if windows_apps.join("notepad.exe").exists() {
+            assert!(
+                apps.iter().any(|app| {
+                    app.id.0.to_ascii_lowercase().contains("windowsnotepad")
+                        || app.title.eq_ignore_ascii_case("notepad")
+                        || app.title.contains("记事本")
+                }),
+                "已安装的记事本没有进入索引"
+            );
+        }
+        if windows_apps.join("mspaint.exe").exists() {
+            assert!(
+                apps.iter().any(|app| {
+                    app.keys.exe_folded.contains("mspaint")
+                        || app.title.eq_ignore_ascii_case("paint")
+                        || app.title.contains("画图")
+                }),
+                "已安装的画图没有进入索引，或不能用 mspaint 搜到"
+            );
+        }
+        assert!(
+            apps.iter().any(|app| {
+                app.title.to_ascii_lowercase().contains("clipchamp")
+                    || app.id.0.to_ascii_lowercase().contains("clipchamp")
+            }),
+            "已安装的 Clipchamp 没有进入索引"
+        );
+        assert!(
+            apps.iter().all(|app| !app.launch_file.starts_with(r"\\?\")),
+            "索引里还有扩展路径前缀"
+        );
+        assert!(
+            apps.iter().all(|app| {
+                app.launch_file.eq_ignore_ascii_case("explorer.exe")
+                    || std::path::Path::new(&app.launch_file).is_file()
+            }),
+            "失效的快捷方式还留在索引里"
+        );
     }
 
     #[test]
@@ -540,6 +744,46 @@ mod tests {
             "登录用户的开始菜单不存在: {}",
             programs.display()
         );
+    }
+
+    #[test]
+    fn manifest_aliases_include_the_name_users_type() {
+        let manifest = r#"
+            <Application Executable="Paint\Paint.exe">
+              <uap5:Extension Category="windows.appExecutionAlias">
+                <uap5:AppExecutionAlias>
+                  <uap5:ExecutionAlias Alias="mspaint.exe"/>
+                </uap5:AppExecutionAlias>
+              </uap5:Extension>
+            </Application>
+        "#;
+        assert_eq!(
+            aliases_from_manifest(manifest),
+            vec!["mspaint.exe".to_string(), "Paint.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn missing_shortcut_targets_are_not_runnable() {
+        assert!(!resolved_target_is_runnable(
+            r"D:\missing\VenusSimulator.exe"
+        ));
+        assert!(!resolved_target_is_runnable(r"C:\App\readme.pdf"));
+        let current = std::env::current_exe().expect("test executable");
+        assert!(resolved_target_is_runnable(
+            current.to_str().expect("utf8 path")
+        ));
+    }
+
+    #[test]
+    fn indexed_paths_drop_the_extended_prefix() {
+        let current = std::env::current_exe().expect("test executable");
+        let normalized = super::normalize_resolved_launch_path(&current.to_string_lossy());
+        assert!(
+            !normalized.starts_with(r"\\?\"),
+            "索引路径不应带扩展前缀: {normalized}"
+        );
+        assert!(std::path::Path::new(&normalized).is_file());
     }
 
     #[test]

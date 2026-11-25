@@ -6,9 +6,12 @@ mod catalog;
 mod icons;
 mod launch_as_user;
 mod tray;
+mod usage;
+mod watch;
 
-pub use catalog::{custom_app, scan_installed_apps};
+pub use catalog::{custom_app, scan_installed_apps, watch_start_menu};
 pub use icons::{load_icons, IconRgba};
+pub use usage::usage_marks;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -438,14 +441,18 @@ pub(crate) fn dos_path(path: &str) -> String {
 }
 
 pub fn reveal_in_folder(path: &str) -> LaunchOutcome {
-    launch("explorer.exe", &format!("/select,\"{path}\""), LaunchMode::LoginUser)
+    launch(
+        "explorer.exe",
+        &format!("/select,\"{path}\""),
+        LaunchMode::LoginUser,
+    )
 }
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn expand_environment(value: &str) -> String {
+pub(crate) fn expand_environment(value: &str) -> String {
     if value.is_empty() || !value.contains('%') {
         return value.to_string();
     }

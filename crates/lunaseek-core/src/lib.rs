@@ -211,6 +211,82 @@ fn best_field_score(
     best
 }
 
+/// 系统使用记录或本机启动记录，用来给索引里已有的程序加分。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageMark {
+    pub launches: u32,
+    pub last_launched_ms: u64,
+    /// 小写的可执行路径，或 `pkg:` 加小写的应用用户模型 ID。
+    pub target_folded: String,
+}
+
+/// 把使用记录对到当前索引。同一目标多次出现时保留较高次数和较近时间。
+pub fn history_from_usage(
+    records: &[AppRecord],
+    marks: &[UsageMark],
+) -> HashMap<AppId, HistoryScore> {
+    let mut by_target: HashMap<&str, (u32, u64)> = HashMap::new();
+    for mark in marks {
+        if mark.target_folded.is_empty() || mark.launches == 0 {
+            continue;
+        }
+        let slot = by_target
+            .entry(mark.target_folded.as_str())
+            .or_insert((0, 0));
+        slot.0 = slot.0.max(mark.launches);
+        slot.1 = slot.1.max(mark.last_launched_ms);
+    }
+    let mut history = HashMap::new();
+    for record in records {
+        let mut launches = 0u32;
+        let mut last = 0u64;
+        for key in usage_keys(record) {
+            let Some((count, when)) = by_target.get(key.as_str()) else {
+                continue;
+            };
+            launches = launches.max(*count);
+            last = last.max(*when);
+        }
+        if launches == 0 {
+            continue;
+        }
+        history.insert(
+            record.id.clone(),
+            HistoryScore {
+                launches_30d: launches,
+                last_launched_ms: last,
+            },
+        );
+    }
+    history
+}
+
+/// 比较用的路径：去掉 `\\?\`，反斜杠，小写。不访问磁盘。
+pub fn fold_usage_path(file: &str) -> String {
+    let stripped = if let Some(rest) = file.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix(r"UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            rest.to_string()
+        }
+    } else {
+        file.to_string()
+    };
+    stripped.replace('/', "\\").to_lowercase()
+}
+
+fn usage_keys(record: &AppRecord) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(aumid) = record.id.0.strip_prefix("pkg:") {
+        keys.push(format!("pkg:{}", aumid.to_lowercase()));
+    }
+    let path = fold_usage_path(&record.launch_file);
+    if !path.is_empty() && path != "explorer.exe" {
+        keys.push(path);
+    }
+    keys
+}
+
 fn history_bonus(score: Option<&HistoryScore>, now_ms: u64) -> i64 {
     let Some(score) = score else {
         return 0;
@@ -379,6 +455,77 @@ mod tests {
         assert_eq!(
             ids(&search(&snapshot, &history, "notepad", 8, now))[0],
             "exact"
+        );
+    }
+
+    #[test]
+    fn frequent_app_ranks_above_an_alphabetical_tie() {
+        let snapshot = sample(vec![
+            record("blend", "Blend for Visual Studio", "blend", "", ""),
+            record("vs", "Visual Studio", "devenv", "", ""),
+            record("code", "Visual Studio Code", "code", "", ""),
+        ]);
+        let now = ONE_DAY_MS * 10;
+        let mut history = HashMap::new();
+        history.insert(
+            AppId("code".to_string()),
+            HistoryScore {
+                launches_30d: 5,
+                last_launched_ms: 0,
+            },
+        );
+        history.insert(
+            AppId("vs".to_string()),
+            HistoryScore {
+                launches_30d: 1,
+                last_launched_ms: 0,
+            },
+        );
+        assert_eq!(
+            ids(&search(&snapshot, &history, "vis", 8, now)),
+            vec!["code", "vs", "blend"]
+        );
+    }
+
+    #[test]
+    fn usage_marks_match_canonical_paths_and_package_ids() {
+        let code = record("code", "Visual Studio Code", "code", "", "");
+        let mut code = code;
+        code.launch_file = r"\\?\C:\Apps\Code.exe".to_string();
+        let notepad = record(
+            "pkg:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+            "Notepad",
+            "",
+            "",
+            "",
+        );
+        let mut notepad = notepad;
+        notepad.launch_file = "explorer.exe".to_string();
+        let history = history_from_usage(
+            &[code, notepad],
+            &[
+                UsageMark {
+                    launches: 2,
+                    last_launched_ms: 10,
+                    target_folded: fold_usage_path(r"C:\Apps\Code.exe"),
+                },
+                UsageMark {
+                    launches: 4,
+                    last_launched_ms: 20,
+                    target_folded: "pkg:microsoft.windowsnotepad_8wekyb3d8bbwe!app".to_string(),
+                },
+                UsageMark {
+                    launches: 99,
+                    last_launched_ms: 30,
+                    target_folded: "explorer.exe".to_string(),
+                },
+            ],
+        );
+        assert_eq!(history[&AppId("code".to_string())].launches_30d, 2);
+        assert_eq!(
+            history[&AppId("pkg:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".to_string())]
+                .launches_30d,
+            4
         );
     }
 

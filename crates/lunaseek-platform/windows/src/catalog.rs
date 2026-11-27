@@ -109,6 +109,9 @@ pub fn scan_installed_apps() -> Vec<AppRecord> {
             })
             .or_insert(Candidate { depth: 0, record });
     }
+    // 提权后 PackageManager 和 AppsFolder 都可能列不出当前用户的商店应用。
+    // 执行别名在用户目录里，不依赖这两个接口，单独补上记事本、画图这类入口。
+    merge_alias_fallbacks(&mut merged, &aliases);
     let mut records: Vec<AppRecord> = merged.into_values().map(|item| item.record).collect();
     records.sort_by(|left, right| left.title.cmp(&right.title));
     records
@@ -577,7 +580,7 @@ fn xml_attribute_values<'a>(manifest: &'a str, attribute: &str) -> Vec<&'a str> 
     values
 }
 
-fn apps_folder_records(aliases: &HashMap<String, Vec<String>>) -> Vec<AppRecord> {
+fn apps_folder_records(aliases: &HashMap<String, ExecutionAlias>) -> Vec<AppRecord> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -619,21 +622,83 @@ fn apps_folder_records(aliases: &HashMap<String, Vec<String>>) -> Vec<AppRecord>
 
 fn apps_folder_record(
     item: &IShellItem,
-    aliases: &HashMap<String, Vec<String>>,
+    aliases: &HashMap<String, ExecutionAlias>,
 ) -> Option<AppRecord> {
-    let title = shell_display_name(item, SIGDN_NORMALDISPLAY)?;
-    if title.starts_with("@{") || should_skip_name(&title) {
-        return None;
-    }
     let aumid = shell_display_name(item, SIGDN_PARENTRELATIVEPARSING)?;
     if !aumid.contains('!') {
         return None;
     }
     let alias_names = aliases
         .get(&aumid.to_ascii_lowercase())
-        .cloned()
+        .map(|alias| alias.names.clone())
         .unwrap_or_default();
+    let raw = shell_display_name(item, SIGDN_NORMALDISPLAY)?;
+    let title = display_title(&raw, &alias_names)?;
+    if should_skip_name(&title) {
+        return None;
+    }
     app_record(title, aumid, alias_names)
+}
+
+fn display_title(raw: &str, alias_names: &[String]) -> Option<String> {
+    if !raw.starts_with("@{") {
+        return (!raw.is_empty()).then(|| raw.to_string());
+    }
+    if let Some(resolved) = resolve_indirect_string(raw) {
+        if !resolved.is_empty() && !resolved.starts_with("@{") {
+            return Some(resolved);
+        }
+    }
+    alias_names.first().map(|name| title_from_alias(name))
+}
+
+fn resolve_indirect_string(source: &str) -> Option<String> {
+    let wide = wide_null(source);
+    let mut buffer = vec![0u16; 512];
+    unsafe {
+        windows::Win32::UI::Shell::SHLoadIndirectString(PCWSTR(wide.as_ptr()), &mut buffer, None)
+            .ok()?;
+    }
+    let text = string_from_wide(&buffer);
+    (!text.is_empty()).then_some(text)
+}
+
+fn title_from_alias(alias: &str) -> String {
+    let stem = Path::new(alias)
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| alias.to_string());
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => stem,
+    }
+}
+
+fn merge_alias_fallbacks(
+    merged: &mut HashMap<AppId, Candidate>,
+    aliases: &HashMap<String, ExecutionAlias>,
+) {
+    for alias in aliases.values() {
+        if !alias.aumid.contains('!') {
+            continue;
+        }
+        let needle = format!("pkg:{}", alias.aumid);
+        if merged.keys().any(|id| id.0.eq_ignore_ascii_case(&needle)) {
+            continue;
+        }
+        let Some(name) = alias.names.first() else {
+            continue;
+        };
+        let Some(record) = app_record(
+            title_from_alias(name),
+            alias.aumid.clone(),
+            alias.names.clone(),
+        ) else {
+            continue;
+        };
+        merged.insert(record.id.clone(), Candidate { depth: 0, record });
+    }
 }
 
 fn app_record(title: String, aumid: String, aliases: Vec<String>) -> Option<AppRecord> {
@@ -666,9 +731,14 @@ fn shell_display_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN)
     }
 }
 
+struct ExecutionAlias {
+    aumid: String,
+    names: Vec<String>,
+}
+
 /// 用户目录 `WindowsApps` 里的执行别名。重解析数据带有应用用户模型 ID，
 /// 提权进程读不到包清单时仍能让 `mspaint` 搜到画图。
-fn execution_aliases(profile: Option<&Path>) -> HashMap<String, Vec<String>> {
+fn execution_aliases(profile: Option<&Path>) -> HashMap<String, ExecutionAlias> {
     let mut aliases = HashMap::new();
     let Some(dir) = windows_apps_dir(profile) else {
         return aliases;
@@ -694,14 +764,17 @@ fn execution_aliases(profile: Option<&Path>) -> HashMap<String, Vec<String>> {
         let Some(aumid) = execution_alias_aumid(&path) else {
             continue;
         };
-        let names = aliases
-            .entry(aumid.to_ascii_lowercase())
-            .or_insert_with(Vec::new);
-        if !names
+        let key = aumid.to_ascii_lowercase();
+        let alias = aliases.entry(key).or_insert_with(|| ExecutionAlias {
+            aumid,
+            names: Vec::new(),
+        });
+        if !alias
+            .names
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(&name))
         {
-            names.push(name);
+            alias.names.push(name);
         }
     }
     aliases
@@ -950,13 +1023,95 @@ mod tests {
     }
 
     #[test]
+    fn alias_fallback_indexes_notepad_and_paint_without_shell_names() {
+        use std::collections::HashMap;
+
+        let mut aliases = HashMap::new();
+        aliases.insert(
+            "microsoft.windowsnotepad_8wekyb3d8bbwe!app".into(),
+            super::ExecutionAlias {
+                aumid: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                names: vec!["notepad.exe".into()],
+            },
+        );
+        aliases.insert(
+            "microsoft.paint_8wekyb3d8bbwe!app".into(),
+            super::ExecutionAlias {
+                aumid: "Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+                names: vec!["mspaint.exe".into(), "pbrush.exe".into()],
+            },
+        );
+        let mut merged = HashMap::new();
+        super::merge_alias_fallbacks(&mut merged, &aliases);
+        let apps: Vec<_> = merged.into_values().map(|item| item.record).collect();
+        let snapshot = lunaseek_core::Snapshot {
+            records: apps.clone(),
+        };
+        for query in ["notepad", "mspaint", "paint"] {
+            let hits =
+                lunaseek_core::search(&snapshot, &std::collections::HashMap::new(), query, 4, 0);
+            assert!(
+                hits.iter().any(|hit| {
+                    apps.iter().any(|app| {
+                        app.id == hit.id
+                            && (app.title.to_ascii_lowercase().contains(query)
+                                || app.keys.exe_folded.contains(query))
+                    })
+                }),
+                "{query} 没有命中执行别名: {apps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_fallback_does_not_replace_a_resolved_display_name() {
+        use std::collections::HashMap;
+
+        let aumid = "Microsoft.Paint_8wekyb3d8bbwe!App";
+        let existing = super::app_record("Paint".into(), aumid.into(), vec!["mspaint.exe".into()])
+            .expect("paint record");
+        let mut merged = HashMap::new();
+        merged.insert(
+            existing.id.clone(),
+            super::Candidate {
+                depth: 0,
+                record: existing,
+            },
+        );
+        let mut aliases = HashMap::new();
+        aliases.insert(
+            aumid.to_ascii_lowercase(),
+            super::ExecutionAlias {
+                aumid: aumid.into(),
+                names: vec!["mspaint.exe".into()],
+            },
+        );
+        super::merge_alias_fallbacks(&mut merged, &aliases);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.values().next().unwrap().record.title, "Paint");
+    }
+
+    #[test]
+    fn unresolved_store_name_falls_back_to_the_alias() {
+        assert_eq!(
+            super::display_title("@{Microsoft.WindowsNotepad}", &["notepad.exe".into()]).as_deref(),
+            Some("Notepad")
+        );
+        assert_eq!(
+            super::display_title("Notepad", &["notepad.exe".into()]).as_deref(),
+            Some("Notepad")
+        );
+    }
+
+    #[test]
     fn apps_folder_lists_notepad_without_package_manager() {
         let aliases = super::execution_aliases(None);
         let notepad = aliases
             .iter()
             .find(|(aumid, _)| aumid.to_ascii_lowercase().contains("windowsnotepad"));
-        let (aumid, names) = notepad.expect("记事本的执行别名没有解析出来");
-        assert!(names
+        let (aumid, alias) = notepad.expect("记事本的执行别名没有解析出来");
+        assert!(alias
+            .names
             .iter()
             .any(|name| name.eq_ignore_ascii_case("notepad.exe")));
         let apps = super::apps_folder_records(&aliases);

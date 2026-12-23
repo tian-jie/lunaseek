@@ -204,6 +204,7 @@ mod tests {
                 subtitle: String::new(),
                 launch_file: format!("/Applications/{index}.app"),
                 launch_args: String::new(),
+                launch_dir: String::new(),
                 can_elevate: false,
             }]);
         }

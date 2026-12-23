@@ -2,16 +2,23 @@
 
 #![cfg(windows)]
 
+mod autostart;
 mod catalog;
+mod hotkey;
 mod icons;
+mod instance;
 mod launch_as_user;
 mod tray;
 mod tray_icon;
 mod usage;
 mod watch;
 
-pub use catalog::{custom_app, scan_installed_apps, watch_start_menu};
+pub use autostart::{set_autostart, AUTOSTART_ARG};
+pub use catalog::{custom_app, login_user_data_dir, scan_installed_apps, watch_start_menu};
+pub use hotkey::Hotkey;
 pub use icons::{load_icons, IconRgba};
+pub use instance::{is_first_instance, show_running_instance};
+pub use tray::TrayActions;
 pub use usage::usage_marks;
 
 use std::ffi::c_void;
@@ -19,24 +26,27 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
     DWM_BLURBEHIND,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_USERS, RRF_RT_REG_DWORD,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramData, FileOpenDialog, IFileOpenDialog, SHGetKnownFolderPath, ShellExecuteW,
@@ -44,7 +54,7 @@ use windows::Win32::UI::Shell::{
     KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, MSG,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, MSG,
     SW_SHOWNORMAL, WM_HOTKEY,
 };
 
@@ -112,15 +122,6 @@ pub fn apply_acrylic(hwnd_bits: isize, inset_px: i32) -> bool {
     unsafe {
         clear_rectangular_frame(hwnd);
         enable_rounded_blur(hwnd, inset_px)
-    }
-}
-
-/// 窗口变高后按新的客户区重设圆角模糊，阴影留白不铺成矩形底。
-pub fn refresh_translucency(hwnd_bits: isize, inset_px: i32) {
-    let hwnd = HWND(hwnd_bits as *mut c_void);
-    unsafe {
-        clear_rectangular_frame(hwnd);
-        let _ = enable_rounded_blur(hwnd, inset_px);
     }
 }
 
@@ -236,20 +237,29 @@ unsafe fn enable_per_pixel_alpha(hwnd: HWND) {
     let _ = DeleteObject(region.into());
 }
 
+/// 登录用户的主题。以其他管理员运行时不看管理员自己的设置。
 pub fn system_uses_dark() -> bool {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    catalog::interactive_login_sid()
+        .and_then(|sid| apps_use_light_theme(HKEY_USERS, &format!(r"{sid}\{KEY}")))
+        .or_else(|| apps_use_light_theme(HKEY_CURRENT_USER, KEY))
+        .is_some_and(|light| !light)
+}
+
+fn apps_use_light_theme(root: HKEY, key: &str) -> Option<bool> {
     unsafe {
         let mut value: u32 = 1;
         let mut size = std::mem::size_of::<u32>() as u32;
-        let ok = RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        let status = RegGetValueW(
+            root,
+            PCWSTR(wide(key).as_ptr()),
             w!("AppsUseLightTheme"),
             RRF_RT_REG_DWORD,
             None,
             Some(&mut value as *mut u32 as *mut c_void),
             Some(&mut size),
         );
-        ok.is_ok() && value == 0
+        status.is_ok().then_some(value != 0)
     }
 }
 
@@ -279,21 +289,27 @@ pub fn foreground_looks_like_ime() -> bool {
     }
 }
 
-/// 在独立线程注册 `Alt+Space` 与通知区域图标。注册失败时打印冲突并返回，不退出进程。
-pub fn listen_alt_space(
-    mut on_press: impl FnMut() + Send + 'static,
-    on_exit: impl Fn() + Send + 'static,
+/// 在独立线程注册全局热键与通知区域图标。热键被占用时托盘仍在，并弹出通知。
+pub fn listen(
+    hotkey: Hotkey,
+    hotkey_label: String,
+    autostart: bool,
+    problem: Option<String>,
+    on_press: impl Fn() + Send + 'static,
+    actions: TrayActions,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || unsafe {
-        let hwnd = match tray::create_tray_host_window(Box::new(on_exit)) {
-            Some(hwnd) => hwnd,
-            None => return,
-        };
-        let modifiers = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0);
-        if RegisterHotKey(Some(hwnd), 1, modifiers, u32::from(VK_SPACE.0)).is_err() {
-            eprintln!("LunaSeek: Alt+Space 注册失败，可能已被其他程序占用。");
-            let _ = DestroyWindow(hwnd);
+        let Some(hwnd) = tray::create_tray_host_window(actions, autostart) else {
             return;
+        };
+        let mut problems: Vec<String> = problem.into_iter().collect();
+        if RegisterHotKey(Some(hwnd), 1, hotkey.modifiers, hotkey.key).is_err() {
+            problems.push(format!(
+                "{hotkey_label} 已被其他程序占用。可以在 config.toml 里换一个热键，再重新启动 LunaSeek。"
+            ));
+        }
+        if !problems.is_empty() {
+            tray::notify(hwnd, &problems.join("\n"));
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -307,6 +323,44 @@ pub fn listen_alt_space(
     })
 }
 
+/// 显示器去掉任务栏后的区域，物理像素。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkArea {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn work_area_at_cursor() -> Option<WorkArea> {
+    unsafe {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).ok()?;
+        work_area(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
+pub fn work_area_of_window(hwnd_bits: isize) -> Option<WorkArea> {
+    let hwnd = HWND(hwnd_bits as *mut c_void);
+    unsafe { work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }
+}
+
+unsafe fn work_area(monitor: HMONITOR) -> Option<WorkArea> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return None;
+    }
+    let area = info.rcWork;
+    Some(WorkArea {
+        left: area.left,
+        top: area.top,
+        width: area.right - area.left,
+        height: area.bottom - area.top,
+    })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchOutcome {
     Started,
@@ -348,23 +402,20 @@ pub fn classify_shell_result(code: isize, elevated: bool) -> LaunchOutcome {
     }
 }
 
-pub fn launch(file: &str, args: &str, mode: LaunchMode) -> LaunchOutcome {
+/// `dir` 是快捷方式记录的起始位置，为空时用目标所在目录。
+pub fn launch(file: &str, args: &str, dir: &str, mode: LaunchMode) -> LaunchOutcome {
     match mode {
-        LaunchMode::LoginUser => launch_as_user::launch_as_login_user(file, args),
-        LaunchMode::ProcessUser => shell_execute_open(file, args),
-        LaunchMode::RunAs => shell_execute_runas(file, args),
+        LaunchMode::LoginUser => launch_as_user::launch_as_login_user(file, args, dir),
+        LaunchMode::ProcessUser => shell_execute_open(file, args, dir),
+        LaunchMode::RunAs => shell_execute(file, args, dir, true),
     }
 }
 
-pub(crate) fn shell_execute_open(file: &str, args: &str) -> LaunchOutcome {
-    shell_execute(file, args, false)
+pub(crate) fn shell_execute_open(file: &str, args: &str, dir: &str) -> LaunchOutcome {
+    shell_execute(file, args, dir, false)
 }
 
-fn shell_execute_runas(file: &str, args: &str) -> LaunchOutcome {
-    shell_execute(file, args, true)
-}
-
-fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
+fn shell_execute(file: &str, args: &str, dir: &str, elevated: bool) -> LaunchOutcome {
     // ShellExecuteW expands variables in the file path, but passes arguments
     // through unchanged. Shortcut arguments such as "%windir%\System32\virtmgmt.msc"
     // must be expanded here, matching how Explorer launches a .lnk.
@@ -372,7 +423,7 @@ fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
     let file_expanded = dos_path(&expand_environment(file));
     let file = wide(&file_expanded);
     let args = wide(&expand_environment(args));
-    let cwd = wide(&working_directory_for_launch(&file_expanded));
+    let cwd = wide(&working_directory_for_launch(&file_expanded, dir));
     let verb = wide(if elevated { "runas" } else { "open" });
     let code = unsafe {
         ShellExecuteW(
@@ -391,45 +442,36 @@ fn shell_execute(file: &str, args: &str, elevated: bool) -> LaunchOutcome {
     classify_shell_result(code.0 as isize, elevated)
 }
 
-/// 子进程工作目录：快捷方式「起始位置」、否则目标/可执行文件所在目录。
-pub(crate) fn working_directory_for_launch(file: &str) -> String {
+/// 子进程工作目录：快捷方式「起始位置」，否则目标所在目录。
+pub(crate) fn working_directory_for_launch(file: &str, dir: &str) -> String {
     use std::path::Path;
 
-    let file = dos_path(file);
-    let path = Path::new(&file);
-    if path
+    if !dir.is_empty() && Path::new(dir).is_dir() {
+        return dos_path(dir);
+    }
+    let mut file = dos_path(file);
+    let is_shortcut = Path::new(&file)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-    {
-        if let Some(dir) = catalog::shortcut_working_directory(path) {
-            let dir = expand_environment(&dir);
-            if !dir.is_empty() {
-                return dos_path(&dir);
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+    if is_shortcut {
+        if let Some(resolved) = catalog::resolve_shortcut_for_session(Path::new(&file)) {
+            if !resolved.dir.is_empty() {
+                return dos_path(&resolved.dir);
             }
-        }
-        if let Some((target, _)) = catalog::resolve_shortcut_launch(path) {
-            let target = expand_environment(&target);
-            if let Some(parent) = Path::new(&target).parent().and_then(|dir| dir.to_str()) {
-                if !parent.is_empty() {
-                    return dos_path(parent);
-                }
-            }
+            file = dos_path(&expand_environment(&resolved.file));
         }
     }
-    let dir = path
+    Path::new(&file)
         .parent()
-        .and_then(|dir| dir.to_str())
+        .map(|dir| dir.to_string_lossy().into_owned())
         .filter(|dir| !dir.is_empty())
-        .map(|dir| dir.to_string())
-        .unwrap_or_else(|| {
+        .or_else(|| {
             std::env::current_dir()
                 .ok()
                 .map(|dir| dir.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".".to_string())
-        });
-    dos_path(&dir)
+        })
+        .unwrap_or_else(|| ".".to_string())
 }
-
 /// `canonicalize` 写出的 `\\?\` 前缀。`CreateProcessWithTokenW` 不接受它。
 pub(crate) fn dos_path(path: &str) -> String {
     let Some(rest) = path.strip_prefix(r"\\?\") else {
@@ -445,6 +487,7 @@ pub fn reveal_in_folder(path: &str) -> LaunchOutcome {
     launch(
         "explorer.exe",
         &format!("/select,\"{path}\""),
+        "",
         LaunchMode::LoginUser,
     )
 }
@@ -490,7 +533,7 @@ mod tests {
     #[test]
     fn launch_working_directory_uses_executable_parent() {
         assert_eq!(
-            working_directory_for_launch(r"C:\Apps\MyTool\bin\app.exe"),
+            working_directory_for_launch(r"C:\Apps\MyTool\bin\app.exe", ""),
             r"C:\Apps\MyTool\bin"
         );
     }
@@ -498,8 +541,19 @@ mod tests {
     #[test]
     fn launch_working_directory_strips_extended_prefix() {
         assert_eq!(
-            working_directory_for_launch(r"\\?\C:\Apps\MyTool\bin\app.exe"),
+            working_directory_for_launch(r"\\?\C:\Apps\MyTool\bin\app.exe", ""),
             r"C:\Apps\MyTool\bin"
+        );
+    }
+
+    #[test]
+    fn recorded_start_directory_wins_unless_it_is_gone() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_string_lossy();
+        assert_eq!(working_directory_for_launch(r"C:\Apps\app.exe", &dir), dir);
+        assert_eq!(
+            working_directory_for_launch(r"C:\Apps\app.exe", r"C:\no such directory"),
+            r"C:\Apps"
         );
     }
 

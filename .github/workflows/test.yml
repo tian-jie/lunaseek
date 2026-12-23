@@ -1,0 +1,29 @@
+# 每个 PR 和 main 上的提交都跑单元测试。
+# 端到端测试需要 Windows Sandbox，GitHub 的机器上没有，发布前在本机跑 tests/sandbox/run.ps1。
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Test
+        run: cargo test --workspace --locked

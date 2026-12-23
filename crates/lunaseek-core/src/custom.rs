@@ -7,6 +7,11 @@ use crate::{keys_from_names, AppId, AppRecord};
 
 pub const MAX_SEARCH_RESULTS: usize = 16;
 const RESULT_ROW_PX: u32 = 56;
+/// 窗口顶边在工作区高度的这个比例处。
+pub const LAUNCHER_TOP_RATIO: f64 = 0.22;
+const SEARCH_BAR_PX: f64 = 72.0;
+const NOTICE_PX: f64 = 24.0;
+const BOTTOM_MARGIN_PX: f64 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOs {
@@ -46,6 +51,7 @@ impl CustomEntry {
             subtitle: self.subtitle,
             launch_file: self.launch_file,
             launch_args: self.launch_args,
+            launch_dir: String::new(),
             can_elevate: self.can_elevate,
         }
     }
@@ -175,6 +181,17 @@ pub fn list_viewport(rows: usize, max_list_px: u32) -> (u32, bool) {
     }
     let visible = (cap / RESULT_ROW_PX).max(1) * RESULT_ROW_PX;
     (visible.min(content), true)
+}
+
+/// 列表最多能占的高度，保证整个窗口连同阴影和提示行都留在工作区里。参数都是逻辑像素。
+pub fn max_list_px(work_height: f64, shadow_pad: f64, has_notice: bool) -> u32 {
+    let notice = if has_notice { NOTICE_PX } else { 0.0 };
+    let available = work_height * (1.0 - LAUNCHER_TOP_RATIO)
+        - SEARCH_BAR_PX
+        - 2.0 * shadow_pad
+        - notice
+        - BOTTOM_MARGIN_PX;
+    available.max(f64::from(RESULT_ROW_PX)) as u32
 }
 
 pub fn is_pe(bytes: &[u8]) -> bool {
@@ -537,6 +554,7 @@ mod tests {
                 subtitle: title,
                 launch_file: String::new(),
                 launch_args: String::new(),
+                launch_dir: String::new(),
                 can_elevate: false,
             });
         }
@@ -557,6 +575,19 @@ mod tests {
         assert_eq!(list_viewport(16, 896), (896, false));
         assert_eq!(list_viewport(16, 400), (392, true));
         assert_eq!(list_viewport(3, 40), (56, true));
+    }
+
+    #[test]
+    fn a_full_list_never_reaches_past_the_work_area() {
+        for work_height in 400..2200 {
+            for has_notice in [false, true] {
+                let work_height = f64::from(work_height);
+                let (list, _) = list_viewport(16, max_list_px(work_height, 22.0, has_notice));
+                let notice = if has_notice { 24.0 } else { 0.0 };
+                let bottom = work_height * 0.22 + 72.0 + 44.0 + notice + f64::from(list);
+                assert!(bottom <= work_height, "{bottom} > {work_height}");
+            }
+        }
     }
 
     #[test]
@@ -582,6 +613,7 @@ mod tests {
             subtitle: "notepad.exe".into(),
             launch_file: r"C:\Windows\notepad.exe".into(),
             launch_args: String::new(),
+            launch_dir: String::new(),
             can_elevate: true,
         };
         let custom = entry(r"C:\Windows\notepad.exe", "notepad").into_record();
@@ -607,6 +639,7 @@ mod tests {
             subtitle: "tool.exe".into(),
             launch_file: r"C:\Apps\tool.exe".into(),
             launch_args: String::new(),
+            launch_dir: String::new(),
             can_elevate: true,
         };
         let second = AppRecord {
@@ -616,6 +649,7 @@ mod tests {
             subtitle: "tool.exe".into(),
             launch_file: r"C:/Apps/tool.exe".into(),
             launch_args: String::new(),
+            launch_dir: String::new(),
             can_elevate: true,
         };
         let merged = merge_installed(vec![first, second], &[]);

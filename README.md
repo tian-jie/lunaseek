@@ -15,7 +15,9 @@ A resident local app launcher. A global hotkey opens a centered search window; t
 - **System look.** Borderless, topmost, transparent window. Windows 11 uses Acrylic and system corners; Windows 10 uses Acrylic; macOS uses Vibrancy; Linux uses a translucent solid color when no shared blur protocol is available. The Windows palette follows the light or dark app theme.
 - **Offline.** No network requests. Icons stay in memory.
 
-Not wired up yet: single instance, login autostart, a config file, tray items other than Exit, a macOS menu-bar quit item, a Linux global hotkey, and a Linux system app index. On Linux the window opens, and manually added programs are searchable.
+- **Always there.** On Windows LunaSeek starts at sign-in (on by default) without opening the window. Starting it again shows the running instance. The tray menu has Show, Start at login, and Exit (labelled in Chinese); hotkey, theme, and result count live in `config.toml`.
+
+Not wired up yet: login autostart, a config file, and a menu-bar quit item on macOS; a global hotkey and a system app index on Linux. On Linux the window opens, and manually added programs are searchable.
 
 ## Stack
 
@@ -54,7 +56,7 @@ The process stays resident. Startup creates the transparent topmost window, star
 | Thread | Role |
 | --- | --- |
 | UI / winit | Draw, input, query the published snapshot |
-| Windows message loop | `Alt+Space`, notification icon, Exit on right-click |
+| Windows message loop | Global hotkey, notification icon and its menu |
 | `lunaseek-app-index` | Full scans, debounced rescans, usage merge |
 | Start Menu watchers (Windows) | One thread per Start Menu directory, blocked in `ReadDirectoryChangesW` |
 | Icons | Windows decodes newly seen apps after a scan; macOS loads icons for the current result set, at most 16 |
@@ -80,7 +82,7 @@ Run:
 cargo run -p lunaseek
 ```
 
-`cargo run` opens the window immediately. If the hotkey is already taken, the process stays up and prints the registration failure. Seed the query at startup:
+`cargo run` opens the window immediately. Exit a running LunaSeek first, or the new process only brings that one up. Debug builds never register autostart. If the hotkey is already taken, the process stays up and the tray shows a notification. Seed the query at startup:
 
 ```powershell
 $env:LUNASEEK_QUERY = "微信"
@@ -97,7 +99,7 @@ Release build:
 cargo build --release -p lunaseek
 ```
 
-A GitHub Release produces a Windows x64 setup and portable zip, macOS Apple Silicon and Intel zips, and a Linux x64 zip.
+A GitHub Release produces a Windows x64 setup and portable zip, macOS Apple Silicon and Intel zips, and a Linux x64 zip. The Windows packages carry the VC runtime DLLs next to `lunaseek.exe`; keep them together.
 
 Keys:
 
@@ -116,6 +118,7 @@ Local files:
 | Platform | Path | Contents |
 | --- | --- | --- |
 | Windows | `%ProgramData%\LunaSeek\custom-apps.json` | Custom apps. A legacy `%LOCALAPPDATA%\LunaSeek\custom-apps.json` is copied once if the new file is missing |
+| Windows | `%LOCALAPPDATA%\LunaSeek\config.toml` | Hotkey, theme, maximum results, autostart. Created on first run in the signed-in user's profile; restart LunaSeek after editing |
 | Windows | `%LOCALAPPDATA%\LunaSeek\launches.txt` | Successful launches, one `milliseconds<TAB>app id` per line, kept for 30 days |
 | macOS | `~/Library/Application Support/LunaSeek/custom-apps.json` | Custom apps |
 | macOS | `~/Library/Caches/LunaSeek/applications-v1.json` | App index cache |
@@ -124,12 +127,17 @@ Local files:
 Tests:
 
 ```powershell
-cargo test -p lunaseek-core
-cargo test -p lunaseek-platform-windows
-cargo test -p lunaseek --bin lunaseek
+cargo test --workspace
 ```
 
-On macOS, also run `cargo test -p lunaseek-platform-macos` and `cargo test -p lunaseek --test macos-window`. Core match tests do not read the local Start Menu.
+Unit tests do not depend on which programs are installed. The end-to-end suite drives the real executable in Windows Sandbox, both as the signed-in user and as a different administrator. Run it before a release; GitHub runners cannot:
+
+```powershell
+.\tests\sandbox\run.ps1
+.\tests\sandbox\run.ps1 -Baseline v1.0.2   # also prove the cases fail on an old release
+```
+
+On macOS, also run `cargo test -p lunaseek --test macos-window`.
 
 ## Privacy
 

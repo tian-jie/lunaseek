@@ -21,9 +21,9 @@ if (-not (Test-Path $exe)) {
     throw "Release binary not found: $exe"
 }
 
-New-Item -ItemType Directory -Force -Path dist | Out-Null
-Copy-Item $exe (Join-Path dist "lunaseek.exe")
-Compress-Archive -Path (Join-Path dist "lunaseek.exe") -DestinationPath $ZipArchive -Force
+$dist = Join-Path $PWD "dist"
+& (Join-Path $PSScriptRoot "stage-windows.ps1") -Exe $exe -Destination $dist -Target $Target
+Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $ZipArchive -Force
 
 $iss = Join-Path $PWD ".github/scripts/lunaseek.iss"
 $setupBaseName = [System.IO.Path]::GetFileNameWithoutExtension($SetupExe)
@@ -44,7 +44,7 @@ if (-not $iscc) {
 
 & $iscc $iss `
     "/DMyAppVersion=$Version" `
-    "/DMySourceDir=$sourceDir" `
+    "/DMySourceDir=$dist" `
     "/DOutputDir=$PWD" `
     "/DOutputBaseFilename=$setupBaseName"
 

@@ -26,9 +26,9 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
-    SHGetKnownFolderItem, ShellLink, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Profile, IEnumShellItems, IShellItem,
+    IShellLinkW, SHGetKnownFolderItem, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 
 /// 把用户拖入的 `.exe` 或指向可执行文件的 `.lnk` 变成一条自定义程序。
@@ -46,7 +46,7 @@ fn shortcut_custom_app(path: &Path) -> Option<AppRecord> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let resolved = resolve_shortcut(path)?;
+    let resolved = resolve_shortcut_for_session(path)?;
     let target = Path::new(&resolved.file);
     if !target.is_file() || !lunaseek_core::is_pe(&read_prefix(target)?) {
         return None;
@@ -88,14 +88,15 @@ pub fn scan_installed_apps() -> Vec<AppRecord> {
     }
     let session = session_login_user();
     let mut merged: HashMap<AppId, Candidate> = HashMap::new();
+    let shift = ProfileShift::for_session(session.as_ref());
     for root in start_menu_roots(session.as_ref()) {
-        walk_shortcuts(&root, &mut merged);
+        walk_shortcuts(&root, shift.as_ref(), &mut merged);
     }
     for record in packaged_apps(session.as_ref().map(|user| user.sid.as_str())) {
         merged.insert(record.id.clone(), Candidate { depth: 0, record });
     }
     // PackageManager 在进程提权后常常枚举不到当前用户的商店应用。
-    // 开始菜单的 AppsFolder 和用户目录里的执行别名不依赖这个接口。
+    // 开始菜单的 AppsFolder 不依赖这个接口，执行别名用来给它补上 `mspaint` 这类可搜的名字。
     let aliases = execution_aliases(session.as_ref().map(|user| user.profile.as_path()));
     for record in apps_folder_records(&aliases) {
         merged
@@ -109,9 +110,6 @@ pub fn scan_installed_apps() -> Vec<AppRecord> {
             })
             .or_insert(Candidate { depth: 0, record });
     }
-    // 提权后 PackageManager 和 AppsFolder 都可能列不出当前用户的商店应用。
-    // 执行别名在用户目录里，不依赖这两个接口，单独补上记事本、画图这类入口。
-    merge_alias_fallbacks(&mut merged, &aliases);
     let mut records: Vec<AppRecord> = merged.into_values().map(|item| item.record).collect();
     records.sort_by(|left, right| left.title.cmp(&right.title));
     records
@@ -125,6 +123,66 @@ struct Candidate {
 struct LoginUser {
     sid: String,
     profile: PathBuf,
+}
+
+/// 把进程账户配置文件里的路径换成会话登录者的同名路径。
+///
+/// 快捷方式按已知文件夹记录目标。以其他管理员运行时，`IShellLink` 会把登录用户的
+/// `AppData\Local\Programs\...` 解析到管理员自己的目录，那里没有这个程序。
+struct ProfileShift {
+    process: PathBuf,
+    session: PathBuf,
+}
+
+impl ProfileShift {
+    /// 进程账户就是登录用户，或者解析不到其中一方时，不需要转换。
+    fn for_session(session: Option<&LoginUser>) -> Option<Self> {
+        Self::between(process_profile()?, session?.profile.clone())
+    }
+
+    fn between(process: PathBuf, session: PathBuf) -> Option<Self> {
+        let same = strip_prefix_ignore_case(&process, &session)
+            .is_some_and(|rest| rest.as_os_str().is_empty());
+        (!same).then_some(Self { process, session })
+    }
+
+    fn hides(&self, path: &Path) -> bool {
+        strip_prefix_ignore_case(path, &self.process).is_some()
+    }
+
+    /// 只有登录用户目录里确实有这个文件或目录时才转换。
+    fn relocate(&self, path: &str) -> Option<String> {
+        let rest = strip_prefix_ignore_case(Path::new(path), &self.process)?;
+        let candidate = self.session.join(rest);
+        candidate
+            .exists()
+            .then(|| candidate.to_string_lossy().into_owned())
+    }
+}
+
+/// 进程令牌所属用户的配置文件目录。`IShellLink` 按令牌重定位目标，
+/// 环境变量可能是从登录用户继承来的，不能用来判断。
+fn process_profile() -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT, None).ok()?;
+        let text = pwstr.to_string().ok().filter(|path| !path.is_empty());
+        CoTaskMemFree(Some(pwstr.as_ptr().cast()));
+        text.map(PathBuf::from)
+    }
+}
+
+/// 按路径分量比较并忽略大小写，`C:\Users\adm` 不会匹配 `C:\Users\admin`。
+fn strip_prefix_ignore_case(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut rest = path.components();
+    for expected in prefix.components() {
+        let actual = rest.next()?;
+        if actual.as_os_str().to_string_lossy().to_lowercase()
+            != expected.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return None;
+        }
+    }
+    Some(rest.as_path().to_path_buf())
 }
 
 fn start_menu_roots(session: Option<&LoginUser>) -> Vec<PathBuf> {
@@ -184,31 +242,30 @@ pub fn interactive_login_sid() -> Option<String> {
     session_login_user().map(|user| user.sid)
 }
 
-/// 解析快捷方式目标，供无法用 ShellExecute 打开 `.lnk` 的启动路径使用。
-pub fn resolve_shortcut_launch(path: &Path) -> Option<(String, String)> {
-    resolve_shortcut(path).map(|resolved| (resolved.file, resolved.args))
+/// 登录用户的 `AppData\Local`。以其他管理员运行时也不会落到管理员自己的目录。
+pub fn login_user_data_dir() -> Option<PathBuf> {
+    session_login_user()
+        .map(|user| user.profile.join(r"AppData\Local"))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
 }
 
-/// 快捷方式属性里的「起始位置」，未设置时返回 `None`。
-pub fn shortcut_working_directory(path: &Path) -> Option<String> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+/// 路径在进程账户自己的用户目录里，而登录用户是另一个人，因此打不开它。
+pub(crate) fn hidden_from_login_user(path: &Path) -> bool {
+    ProfileShift::for_session(session_login_user().as_ref()).is_some_and(|shift| shift.hides(path))
+}
+
+/// 按进程账户解析快捷方式。使用记录来自进程账户的注册表，不能换成登录用户的目录。
+pub fn resolve_shortcut_as_process(path: &Path) -> Option<String> {
+    resolve_shortcut(path, None).map(|resolved| resolved.file)
+}
+
+/// 按登录用户解析快捷方式，供无法用 ShellExecute 打开 `.lnk` 的启动路径使用。
+pub(crate) fn resolve_shortcut_for_session(path: &Path) -> Option<Resolved> {
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
-        persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
-        let mut buffer = vec![0u16; 1024];
-        link.GetWorkingDirectory(&mut buffer).ok()?;
-        let dir = string_from_wide(&buffer);
-        if dir.is_empty() {
-            None
-        } else {
-            Some(dir)
-        }
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    let shift = ProfileShift::for_session(session_login_user().as_ref());
+    resolve_shortcut(path, shift.as_ref())
 }
 
 /// 交互会话的登录用户。进程以其他管理员运行时，令牌用户和会话登录者不是同一个人。
@@ -333,7 +390,11 @@ fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn walk_shortcuts(dir: &Path, merged: &mut HashMap<AppId, Candidate>) {
+fn walk_shortcuts(
+    dir: &Path,
+    shift: Option<&ProfileShift>,
+    merged: &mut HashMap<AppId, Candidate>,
+) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return,
@@ -341,13 +402,13 @@ fn walk_shortcuts(dir: &Path, merged: &mut HashMap<AppId, Candidate>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk_shortcuts(&path, merged);
+            walk_shortcuts(&path, shift, merged);
             continue;
         }
         if path.extension().and_then(|ext| ext.to_str()) != Some("lnk") {
             continue;
         }
-        if let Some(record) = shortcut_record(&path) {
+        if let Some(record) = shortcut_record(&path, shift) {
             let id = record.id.clone();
             let depth = path.components().count();
             match merged.get(&id) {
@@ -360,12 +421,12 @@ fn walk_shortcuts(dir: &Path, merged: &mut HashMap<AppId, Candidate>) {
     }
 }
 
-fn shortcut_record(path: &Path) -> Option<AppRecord> {
+fn shortcut_record(path: &Path, shift: Option<&ProfileShift>) -> Option<AppRecord> {
     let display = path.file_stem()?.to_string_lossy().to_string();
     if should_skip_name(&display) {
         return None;
     }
-    let resolved = resolve_shortcut(path)?;
+    let resolved = resolve_shortcut(path, shift)?;
     let target = crate::expand_environment(&resolved.file);
     if !resolved_target_is_runnable(&target) {
         return None;
@@ -387,6 +448,7 @@ fn shortcut_record(path: &Path) -> Option<AppRecord> {
         subtitle: executable,
         launch_file,
         launch_args: resolved.args,
+        launch_dir: resolved.dir,
         can_elevate: true,
     })
 }
@@ -402,12 +464,14 @@ fn normalize_resolved_launch_path(file: &str) -> String {
     crate::dos_path(&normalized)
 }
 
-struct Resolved {
-    file: String,
-    args: String,
+pub(crate) struct Resolved {
+    pub(crate) file: String,
+    pub(crate) args: String,
+    /// 属性里的「起始位置」。没有填或目录不存在时为空。
+    pub(crate) dir: String,
 }
 
-fn resolve_shortcut(path: &Path) -> Option<Resolved> {
+fn resolve_shortcut(path: &Path, shift: Option<&ProfileShift>) -> Option<Resolved> {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -424,11 +488,25 @@ fn resolve_shortcut(path: &Path) -> Option<Resolved> {
         if file.is_empty() {
             return None;
         }
+        let relocate = |path: String| {
+            shift
+                .and_then(|shift| shift.relocate(&crate::expand_environment(&path)))
+                .unwrap_or(path)
+        };
         buffer.fill(0);
         let _ = link.GetArguments(&mut buffer);
+        let args = string_from_wide(&buffer);
+        buffer.fill(0);
+        let _ = link.GetWorkingDirectory(&mut buffer);
+        let dir = crate::expand_environment(&relocate(string_from_wide(&buffer)));
         Some(Resolved {
-            file,
-            args: string_from_wide(&buffer),
+            file: relocate(file),
+            args,
+            dir: if Path::new(&dir).is_dir() {
+                dir
+            } else {
+                String::new()
+            },
         })
     }
 }
@@ -521,6 +599,7 @@ fn packaged_record(
         subtitle,
         launch_file: "explorer.exe".to_string(),
         launch_args: format!("shell:AppsFolder\\{aumid}"),
+        launch_dir: String::new(),
         can_elevate: false,
     })
 }
@@ -580,7 +659,7 @@ fn xml_attribute_values<'a>(manifest: &'a str, attribute: &str) -> Vec<&'a str> 
     values
 }
 
-fn apps_folder_records(aliases: &HashMap<String, ExecutionAlias>) -> Vec<AppRecord> {
+fn apps_folder_records(aliases: &HashMap<String, Vec<String>>) -> Vec<AppRecord> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -622,7 +701,7 @@ fn apps_folder_records(aliases: &HashMap<String, ExecutionAlias>) -> Vec<AppReco
 
 fn apps_folder_record(
     item: &IShellItem,
-    aliases: &HashMap<String, ExecutionAlias>,
+    aliases: &HashMap<String, Vec<String>>,
 ) -> Option<AppRecord> {
     let aumid = shell_display_name(item, SIGDN_PARENTRELATIVEPARSING)?;
     if !aumid.contains('!') {
@@ -630,7 +709,7 @@ fn apps_folder_record(
     }
     let alias_names = aliases
         .get(&aumid.to_ascii_lowercase())
-        .map(|alias| alias.names.clone())
+        .cloned()
         .unwrap_or_default();
     let raw = shell_display_name(item, SIGDN_NORMALDISPLAY)?;
     let title = display_title(&raw, &alias_names)?;
@@ -675,32 +754,6 @@ fn title_from_alias(alias: &str) -> String {
     }
 }
 
-fn merge_alias_fallbacks(
-    merged: &mut HashMap<AppId, Candidate>,
-    aliases: &HashMap<String, ExecutionAlias>,
-) {
-    for alias in aliases.values() {
-        if !alias.aumid.contains('!') {
-            continue;
-        }
-        let needle = format!("pkg:{}", alias.aumid);
-        if merged.keys().any(|id| id.0.eq_ignore_ascii_case(&needle)) {
-            continue;
-        }
-        let Some(name) = alias.names.first() else {
-            continue;
-        };
-        let Some(record) = app_record(
-            title_from_alias(name),
-            alias.aumid.clone(),
-            alias.names.clone(),
-        ) else {
-            continue;
-        };
-        merged.insert(record.id.clone(), Candidate { depth: 0, record });
-    }
-}
-
 fn app_record(title: String, aumid: String, aliases: Vec<String>) -> Option<AppRecord> {
     if title.is_empty() || aumid.is_empty() {
         return None;
@@ -717,6 +770,7 @@ fn app_record(title: String, aumid: String, aliases: Vec<String>) -> Option<AppR
         subtitle,
         launch_file: "explorer.exe".to_string(),
         launch_args: format!("shell:AppsFolder\\{aumid}"),
+        launch_dir: String::new(),
         can_elevate: false,
     })
 }
@@ -731,15 +785,10 @@ fn shell_display_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN)
     }
 }
 
-struct ExecutionAlias {
-    aumid: String,
-    names: Vec<String>,
-}
-
-/// 用户目录 `WindowsApps` 里的执行别名。重解析数据带有应用用户模型 ID，
+/// 用户目录 `WindowsApps` 里的执行别名，按小写的应用用户模型 ID 归组。重解析数据带有应用用户模型 ID，
 /// 提权进程读不到包清单时仍能让 `mspaint` 搜到画图。
-fn execution_aliases(profile: Option<&Path>) -> HashMap<String, ExecutionAlias> {
-    let mut aliases = HashMap::new();
+fn execution_aliases(profile: Option<&Path>) -> HashMap<String, Vec<String>> {
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
     let Some(dir) = windows_apps_dir(profile) else {
         return aliases;
     };
@@ -764,18 +813,10 @@ fn execution_aliases(profile: Option<&Path>) -> HashMap<String, ExecutionAlias> 
         let Some(aumid) = execution_alias_aumid(&path) else {
             continue;
         };
-        let key = aumid.to_ascii_lowercase();
-        let alias = aliases.entry(key).or_insert_with(|| ExecutionAlias {
-            aumid,
-            names: Vec::new(),
-        });
-        if !alias
-            .names
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&name))
-        {
-            alias.names.push(name);
-        }
+        push_alias(
+            aliases.entry(aumid.to_ascii_lowercase()).or_default(),
+            &name,
+        );
     }
     aliases
 }
@@ -924,171 +965,51 @@ mod tests {
         assert!(!should_skip_name("Visual Studio Code"));
     }
 
+    /// 夹具目录里放各种快捷方式，不看本机装了什么。
     #[test]
-    fn vis_query_follows_usage_on_this_machine() {
-        let apps = super::scan_installed_apps();
-        let marks = crate::usage_marks();
-        let history = lunaseek_core::history_from_usage(&apps, &marks);
-        let snapshot = lunaseek_core::Snapshot { records: apps };
-        let hits = lunaseek_core::search(&snapshot, &history, "vis", 8, 0);
-        let titles: Vec<&str> = hits
-            .iter()
-            .filter_map(|hit| {
-                snapshot
-                    .records
-                    .iter()
-                    .find(|record| record.id == hit.id)
-                    .map(|record| record.title.as_str())
-            })
-            .collect();
-        let code = titles
-            .iter()
-            .position(|title| *title == "Visual Studio Code");
-        let blend = titles
-            .iter()
-            .position(|title| *title == "Blend for Visual Studio");
-        if let (Some(code), Some(blend)) = (code, blend) {
-            assert!(
-                code < blend,
-                "常用的 Visual Studio Code 应该排在 Blend 前面: {titles:?}"
-            );
+    fn fixture_start_menu_keeps_programs_and_drops_the_rest() {
+        let root = std::env::temp_dir().join(format!("lunaseek-menu-{}", std::process::id()));
+        let menu = root.join("menu");
+        let work = root.join("work");
+        std::fs::create_dir_all(menu.join("Nested")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let exe = root.join("Tool.exe");
+        let gone = root.join("gone.exe");
+        let manual = root.join("manual.txt");
+        for file in [&exe, &gone, &manual] {
+            std::fs::write(file, b"MZ").unwrap();
         }
+        write_shortcut(&menu.join("Tool.lnk"), &exe, &work);
+        write_shortcut(&menu.join("Nested").join("Tool deeper.lnk"), &exe, &work);
+        write_shortcut(&menu.join("Uninstall Tool.lnk"), &exe, &work);
+        write_shortcut(&menu.join("Manual.lnk"), &manual, &work);
+        write_shortcut(&menu.join("Gone.lnk"), &gone, &work);
+        std::fs::remove_file(&gone).unwrap();
+
+        let mut merged = std::collections::HashMap::new();
+        super::walk_shortcuts(&menu, None, &mut merged);
+        let records: Vec<_> = merged.into_values().map(|item| item.record).collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].title, "Tool");
+        assert_eq!(records[0].subtitle, "Tool.exe");
+        assert_eq!(Path::new(&records[0].launch_dir), work);
+
+        write_shortcut(&menu.join("Tool.lnk"), &exe, &root.join("missing"));
+        let record = super::shortcut_record(&menu.join("Tool.lnk"), None).unwrap();
+        assert!(record.launch_dir.is_empty(), "不存在的起始位置不能用");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 只检查对任何机器都成立的事。具体程序能不能搜到，由沙箱测试负责。
     #[test]
-    fn scans_this_machine() {
-        let apps = super::scan_installed_apps();
-        assert!(apps.len() > 5, "索引结果太少: {}", apps.len());
-        assert!(apps.iter().any(|app| app.id.0.starts_with("win32:")));
-        let windows_apps = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
-        let Some(windows_apps) = windows_apps else {
-            return;
-        };
-        let windows_apps = windows_apps.join(r"Microsoft\WindowsApps");
-        if windows_apps.join("notepad.exe").exists() {
+    fn scanned_records_can_all_be_launched() {
+        for app in super::scan_installed_apps() {
+            assert!(!app.launch_file.starts_with(r"\\?\"), "{app:?}");
             assert!(
-                apps.iter().any(|app| {
-                    app.id.0.to_ascii_lowercase().contains("windowsnotepad")
-                        || app.title.eq_ignore_ascii_case("notepad")
-                        || app.title.contains("记事本")
-                }),
-                "已安装的记事本没有进入索引"
+                app.launch_file == "explorer.exe" || Path::new(&app.launch_file).is_file(),
+                "{app:?}"
             );
         }
-        if windows_apps.join("mspaint.exe").exists() {
-            assert!(
-                apps.iter().any(|app| {
-                    app.keys.exe_folded.contains("mspaint")
-                        || app.title.eq_ignore_ascii_case("paint")
-                        || app.title.contains("画图")
-                }),
-                "已安装的画图没有进入索引，或不能用 mspaint 搜到"
-            );
-        }
-        assert!(
-            apps.iter().any(|app| {
-                app.title.to_ascii_lowercase().contains("clipchamp")
-                    || app.id.0.to_ascii_lowercase().contains("clipchamp")
-            }),
-            "已安装的 Clipchamp 没有进入索引"
-        );
-        assert!(
-            apps.iter().all(|app| !app.launch_file.starts_with(r"\\?\")),
-            "索引里还有扩展路径前缀"
-        );
-        assert!(
-            apps.iter().all(|app| {
-                app.launch_file.eq_ignore_ascii_case("explorer.exe")
-                    || std::path::Path::new(&app.launch_file).is_file()
-            }),
-            "失效的快捷方式还留在索引里"
-        );
-        let snapshot = lunaseek_core::Snapshot {
-            records: apps.clone(),
-        };
-        for (query, title) in [
-            ("notepad", "Notepad"),
-            ("paint", "Paint"),
-            ("mspaint", "Paint"),
-        ] {
-            let hits =
-                lunaseek_core::search(&snapshot, &std::collections::HashMap::new(), query, 1, 0);
-            let found = hits.first().and_then(|hit| {
-                apps.iter()
-                    .find(|app| app.id == hit.id)
-                    .map(|app| app.title.as_str())
-            });
-            assert_eq!(found, Some(title), "{query} 的第一条结果不对");
-        }
-    }
-
-    #[test]
-    fn alias_fallback_indexes_notepad_and_paint_without_shell_names() {
-        use std::collections::HashMap;
-
-        let mut aliases = HashMap::new();
-        aliases.insert(
-            "microsoft.windowsnotepad_8wekyb3d8bbwe!app".into(),
-            super::ExecutionAlias {
-                aumid: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
-                names: vec!["notepad.exe".into()],
-            },
-        );
-        aliases.insert(
-            "microsoft.paint_8wekyb3d8bbwe!app".into(),
-            super::ExecutionAlias {
-                aumid: "Microsoft.Paint_8wekyb3d8bbwe!App".into(),
-                names: vec!["mspaint.exe".into(), "pbrush.exe".into()],
-            },
-        );
-        let mut merged = HashMap::new();
-        super::merge_alias_fallbacks(&mut merged, &aliases);
-        let apps: Vec<_> = merged.into_values().map(|item| item.record).collect();
-        let snapshot = lunaseek_core::Snapshot {
-            records: apps.clone(),
-        };
-        for query in ["notepad", "mspaint", "paint"] {
-            let hits =
-                lunaseek_core::search(&snapshot, &std::collections::HashMap::new(), query, 4, 0);
-            assert!(
-                hits.iter().any(|hit| {
-                    apps.iter().any(|app| {
-                        app.id == hit.id
-                            && (app.title.to_ascii_lowercase().contains(query)
-                                || app.keys.exe_folded.contains(query))
-                    })
-                }),
-                "{query} 没有命中执行别名: {apps:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn alias_fallback_does_not_replace_a_resolved_display_name() {
-        use std::collections::HashMap;
-
-        let aumid = "Microsoft.Paint_8wekyb3d8bbwe!App";
-        let existing = super::app_record("Paint".into(), aumid.into(), vec!["mspaint.exe".into()])
-            .expect("paint record");
-        let mut merged = HashMap::new();
-        merged.insert(
-            existing.id.clone(),
-            super::Candidate {
-                depth: 0,
-                record: existing,
-            },
-        );
-        let mut aliases = HashMap::new();
-        aliases.insert(
-            aumid.to_ascii_lowercase(),
-            super::ExecutionAlias {
-                aumid: aumid.into(),
-                names: vec!["mspaint.exe".into()],
-            },
-        );
-        super::merge_alias_fallbacks(&mut merged, &aliases);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged.values().next().unwrap().record.title, "Paint");
     }
 
     #[test]
@@ -1100,32 +1021,6 @@ mod tests {
         assert_eq!(
             super::display_title("Notepad", &["notepad.exe".into()]).as_deref(),
             Some("Notepad")
-        );
-    }
-
-    #[test]
-    fn apps_folder_lists_notepad_without_package_manager() {
-        let aliases = super::execution_aliases(None);
-        let notepad = aliases
-            .iter()
-            .find(|(aumid, _)| aumid.to_ascii_lowercase().contains("windowsnotepad"));
-        let (aumid, alias) = notepad.expect("记事本的执行别名没有解析出来");
-        assert!(alias
-            .names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("notepad.exe")));
-        let apps = super::apps_folder_records(&aliases);
-        assert!(
-            apps.iter().any(|app| {
-                app.id.0.eq_ignore_ascii_case(&format!("pkg:{aumid}"))
-                    && app.keys.exe_folded.contains("notepad")
-            }),
-            "应用列表里没有记事本"
-        );
-        assert!(
-            apps.iter()
-                .any(|app| app.keys.exe_folded.contains("mspaint")),
-            "应用列表里的画图不能用 mspaint 搜到"
         );
     }
 
@@ -1166,12 +1061,82 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_resolved_into_the_admin_profile_is_indexed_from_the_login_profile() {
+        let root = std::env::temp_dir().join(format!(
+            "lunaseek-shift-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = PathBuf::from(crate::dos_path(
+            &root.canonicalize().unwrap().to_string_lossy(),
+        ));
+        let relative = r"AppData\Local\Programs\winc\winc.exe";
+        let admin = root.join("admin");
+        let login = root.join("login");
+        for profile in [&admin, &login] {
+            let exe = profile.join(relative);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, b"MZ").unwrap();
+        }
+        let link = root.join("Winc.lnk");
+        write_shortcut(&link, &admin.join(relative), &admin.join("AppData"));
+        std::fs::remove_dir_all(admin.join("AppData")).unwrap();
+        std::fs::create_dir_all(admin.join(relative).parent().unwrap()).unwrap();
+        std::fs::write(admin.join(relative), b"MZ").unwrap();
+        std::fs::remove_file(admin.join(relative)).unwrap();
+
+        assert!(
+            super::shortcut_record(&link, None).is_none(),
+            "不转换时目标不存在，应该被过滤"
+        );
+        let shift = super::ProfileShift::between(admin, login.clone()).expect("两个不同的用户");
+        let record = super::shortcut_record(&link, Some(&shift)).expect("登录用户的程序");
+        assert_eq!(record.title, "Winc");
+        assert!(record
+            .launch_file
+            .eq_ignore_ascii_case(&login.join(relative).to_string_lossy()));
+        assert!(
+            record
+                .launch_dir
+                .eq_ignore_ascii_case(&login.join("AppData").to_string_lossy()),
+            "起始位置也要换成登录用户的目录: {}",
+            record.launch_dir
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_shift_only_applies_between_different_users() {
+        assert!(super::ProfileShift::between(
+            PathBuf::from(r"C:\Users\KTIAN01"),
+            PathBuf::from(r"C:\Users\ktian01"),
+        )
+        .is_none());
+        assert_eq!(
+            super::strip_prefix_ignore_case(
+                Path::new(r"C:\Users\ADM\AppData\a.exe"),
+                Path::new(r"C:\Users\adm"),
+            ),
+            Some(PathBuf::from(r"AppData\a.exe"))
+        );
+        assert!(super::strip_prefix_ignore_case(
+            Path::new(r"C:\Users\admin\a.exe"),
+            Path::new(r"C:\Users\adm"),
+        )
+        .is_none());
+    }
+
+    #[test]
     fn packaged_apps_query_the_session_user_when_known() {
         assert_eq!(super::package_query_sid(Some("S-1-5-21-1")), "S-1-5-21-1");
         assert_eq!(super::package_query_sid(None), "");
     }
 
     #[test]
+    #[ignore = "需要有人登录的桌面会话，CI 上没有；沙箱测试会覆盖"]
     fn resolves_the_interactive_session_user() {
         let user = super::session_login_user().expect("session login user");
         assert!(user.sid.starts_with("S-1-"), "{}", user.sid);
@@ -1260,20 +1225,18 @@ mod tests {
         std::fs::write(&text, b"notes").unwrap();
         assert!(super::custom_app(&text).is_none());
 
-        let notepad = std::path::PathBuf::from(r"C:\Windows\System32\notepad.exe");
-        if notepad.is_file() {
-            let link = root.join("Notepad Link.lnk");
-            write_shortcut(&link, &notepad);
-            let record = super::custom_app(&link).expect("shortcut");
-            assert_eq!(record.title, "Notepad Link");
-            assert!(record.can_elevate);
-            assert_eq!(record.launch_file, link.to_string_lossy());
-            assert!(record.subtitle.contains("Notepad Link.lnk"));
-        }
+        let link = root.join("Portable Link.lnk");
+        // Shell 不给上面那个假的 PE 建快捷方式，用测试程序自己当目标。
+        write_shortcut(&link, &std::env::current_exe().unwrap(), &root);
+        let record = super::custom_app(&link).expect("shortcut");
+        assert_eq!(record.title, "Portable Link");
+        assert!(record.can_elevate);
+        assert_eq!(record.launch_file, link.to_string_lossy());
+        assert!(record.subtitle.contains("Portable Link.lnk"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn write_shortcut(link_path: &std::path::Path, target: &std::path::Path) {
+    fn write_shortcut(link_path: &Path, target: &Path, start_in: &Path) {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::{Interface, PCWSTR};
         use windows::Win32::System::Com::{
@@ -1294,6 +1257,8 @@ mod tests {
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
             link.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+            link.SetWorkingDirectory(PCWSTR(wide(start_in).as_ptr()))
+                .unwrap();
             let persist: IPersistFile = link.cast().unwrap();
             persist
                 .Save(PCWSTR(wide(link_path).as_ptr()), true)

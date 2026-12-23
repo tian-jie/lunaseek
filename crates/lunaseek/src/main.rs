@@ -4,13 +4,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod config;
 mod custom_store;
 mod history_store;
 
-use lunaseek_core::{AppId, AppRecord, Snapshot, MAX_SEARCH_RESULTS};
+use config::{Config, Theme};
+use lunaseek_core::{AppId, AppRecord, Snapshot};
 use lunaseek_ui::{CustomRow, CustomShelf, MainWindow, ResultRow};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -45,7 +47,37 @@ fn prefer_simplified_chinese_fallback() {
     }
 }
 
+/// 本次运行的配置。改配置文件后下次启动才生效，所以只读一次。
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+fn config() -> &'static Config {
+    CONFIG.get_or_init(Config::default)
+}
+
+/// 随登录启动时只常驻，不弹出搜索窗口。
+fn started_at_login() -> bool {
+    #[cfg(windows)]
+    {
+        std::env::args_os().any(|arg| arg == lunaseek_platform_windows::AUTOSTART_ARG)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    let hidden = started_at_login();
+    #[cfg(windows)]
+    if !lunaseek_platform_windows::is_first_instance() {
+        if !hidden {
+            lunaseek_platform_windows::show_running_instance();
+        }
+        return Ok(());
+    }
+    let (loaded, config_problem) = config::load();
+    let _ = CONFIG.set(loaded);
+
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("skia-opengl".into())
@@ -60,7 +92,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_shadow_pad(22.0);
         shelf.set_shadow_pad(22.0);
     }
-    shelf.set_dark(system_dark());
+    shelf.set_dark(use_dark());
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let icons: IconMap = Arc::new(Mutex::new(HashMap::new()));
     let indexing = Arc::new(AtomicBool::new(true));
@@ -89,7 +121,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }) = load_app_icons(&records);
         }
     }
-    ui.set_dark(system_dark());
+    ui.set_dark(use_dark());
     bind_query(
         &ui,
         snapshot.clone(),
@@ -119,21 +151,38 @@ fn main() -> Result<(), slint::PlatformError> {
         history,
     );
     let hotkey_ui = ui.as_weak();
-    let _hotkey = start_hotkey(move || {
+    let _hotkey = start_hotkey(config_problem, move |summon| {
         let weak = hotkey_ui.clone();
         let catalog = catalog.clone();
         if let Err(error) = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
-                toggle(&ui, &catalog);
+                match summon {
+                    Summon::Toggle => toggle(&ui, &catalog),
+                    Summon::Show if ui.window().is_visible() => focus_launcher(&ui),
+                    Summon::Show => {
+                        show_launcher(&ui, &catalog);
+                    }
+                }
             }
         }) {
             eprintln!("LunaSeek: 无法处理全局快捷键：{error}");
         }
     });
-    ui.show()?;
-    finish_startup(ui.as_weak(), 0);
+    if !hidden {
+        ui.show()?;
+        finish_startup(ui.as_weak(), 0);
+    }
     // 隐藏最后一个窗口时，默认事件循环会直接退出。启动器要常驻，等热键再打开。
     slint::run_event_loop_until_quit()
+}
+
+#[derive(Clone, Copy)]
+enum Summon {
+    /// 全局热键：显示或隐藏。
+    Toggle,
+    /// 托盘菜单，或又启动了一次 LunaSeek：总是显示。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Show,
 }
 
 fn finish_startup(weak: slint::Weak<MainWindow>, attempt: u8) {
@@ -352,13 +401,14 @@ fn apply_query(
     } else {
         ui.set_notice(String::new().into());
     }
+    ui.set_notice_pinned(false);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
     let hits = cache
         .search
-        .search(snapshot, history, text, MAX_SEARCH_RESULTS, now);
+        .search(snapshot, history, text, config().max_results, now);
     let matched: Vec<AppRecord> = hits
         .iter()
         .filter_map(|hit| snapshot.records.iter().find(|record| record.id == hit.id))
@@ -402,12 +452,11 @@ fn apply_query(
         })
         .collect();
     *shown_hits.borrow_mut() = matched;
-    let (viewport, _) = lunaseek_core::list_viewport(rows.len(), work_list_px(ui));
-    ui.set_list_viewport(viewport as f32);
-    if ui.get_custom_open() {
-        shelf.set_shelf_height(shelf_outer_height(ui, f64::from(viewport)));
-    }
     ui.set_results(ModelRc::from(Rc::new(VecModel::from(rows))));
+    fit_list(ui);
+    if ui.get_custom_open() {
+        shelf.set_shelf_height(shelf_outer_height(ui, f64::from(ui.get_list_viewport())));
+    }
     let apps = ModelRc::from(Rc::new(VecModel::from(custom_rows(custom, icons, cache))));
     shelf.set_custom_apps(apps);
     ui.set_selected(0);
@@ -431,24 +480,51 @@ fn custom_rows(
         .collect()
 }
 
+/// 按结果条数和提示行重新算列表高度，不超出工作区。
+fn fit_list(ui: &MainWindow) {
+    let rows = ui.get_results().row_count();
+    let (viewport, _) = lunaseek_core::list_viewport(rows, work_list_px(ui));
+    ui.set_list_viewport(viewport as f32);
+}
+
+/// 告诉用户刚才的操作没有成功。保留到下一次输入或窗口关闭。
+fn pin_notice(ui: &MainWindow, text: slint::SharedString) {
+    ui.set_notice(text);
+    ui.set_notice_pinned(true);
+    fit_list(ui);
+}
+
 fn work_list_px(ui: &MainWindow) -> u32 {
-    let notice = if ui.get_notice().is_empty() { 0 } else { 24 };
-    let shadow = f64::from(ui.get_shadow_pad()) * 2.0;
-    let available = ui
-        .window()
+    ui.window()
         .with_winit_window(|window| {
-            let Some(monitor) = window
-                .current_monitor()
-                .or_else(|| window.primary_monitor())
-            else {
-                return 16 * 56;
-            };
-            let scale = window.scale_factor().max(0.1);
-            let logical = monitor.size().height as f64 / scale;
-            (logical * 0.78 - 16.0 - 72.0 - shadow).max(56.0) as u32
+            let height = window_work_height(window)?;
+            Some(lunaseek_core::max_list_px(
+                height / window.scale_factor().max(0.1),
+                f64::from(ui.get_shadow_pad()),
+                !ui.get_notice().is_empty(),
+            ))
         })
-        .unwrap_or(16 * 56);
-    available.saturating_sub(notice).max(56)
+        .flatten()
+        .unwrap_or(16 * 56)
+}
+
+/// 窗口所在显示器的可用高度，物理像素。Windows 上不含任务栏。
+fn window_work_height(window: &slint::winit_030::winit::window::Window) -> Option<f64> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(RawWindowHandle::Win32(win32)) = window.window_handle().map(|h| h.as_raw()) {
+            if let Some(area) =
+                lunaseek_platform_windows::work_area_of_window(win32.hwnd.get() as isize)
+            {
+                return Some(f64::from(area.height));
+            }
+        }
+    }
+    window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+        .map(|monitor| f64::from(monitor.size().height))
 }
 
 fn row_icon(
@@ -665,7 +741,11 @@ fn refresh_current_query(weak: &slint::Weak<MainWindow>) {
     };
     let query = ui.get_query();
     let selected = ui.get_selected();
+    let pinned = ui.get_notice_pinned().then(|| ui.get_notice());
     ui.invoke_query_changed(query.clone());
+    if let Some(notice) = pinned {
+        pin_notice(&ui, notice);
+    }
     if query.is_empty() {
         return;
     }
@@ -770,12 +850,12 @@ fn accept_dropped(
 ) {
     let Some(record) = custom_store::inspect(path) else {
         ui.invoke_query_changed(ui.get_query());
-        ui.set_notice("无法添加".into());
+        pin_notice(ui, "无法添加".into());
         return;
     };
     if !remember_custom(snapshot, custom, record.clone()) {
         ui.invoke_query_changed(ui.get_query());
-        ui.set_notice("已经添加过".into());
+        pin_notice(ui, "已经添加过".into());
         return;
     }
     #[cfg(windows)]
@@ -871,7 +951,7 @@ fn bind_window(
         };
         let target = reveal_target(&record);
         if !can_reveal_app(target) {
-            ui.set_notice("无法打开所在文件夹".into());
+            pin_notice(&ui, "无法打开所在文件夹".into());
             return;
         }
         reveal_folder(&ui, target, &folder_catalog);
@@ -1184,11 +1264,12 @@ fn open_selected(
 ) {
     let elevated = launch_mode == 2;
     if elevated && !record.can_elevate {
-        ui.set_notice("无法以管理员运行".into());
+        pin_notice(ui, "无法以管理员运行".into());
         return;
     }
     let file = record.launch_file.clone();
     let args = record.launch_args.clone();
+    let dir = record.launch_dir.clone();
     let app_id = record.id.clone();
     let query = ui.get_query().to_string();
     let selected = ui.get_selected();
@@ -1196,7 +1277,7 @@ fn open_selected(
     let catalog = catalog.clone();
     let history = history.clone();
     std::thread::spawn(move || {
-        let outcome = launch_app(&file, &args, launch_mode);
+        let outcome = launch_app(&file, &args, &dir, launch_mode);
         if outcome == LaunchReport::Started {
             note_launch(&history, &app_id);
         }
@@ -1213,7 +1294,7 @@ fn open_selected(
                     ui.set_query(query.clone().into());
                     ui.invoke_query_changed(query.into());
                     ui.set_selected(selected);
-                    ui.set_notice("无法打开这个应用".into());
+                    pin_notice(&ui, "无法打开这个应用".into());
                     ui.invoke_focus_query();
                 }
             }
@@ -1250,10 +1331,10 @@ enum LaunchReport {
 }
 
 #[cfg(windows)]
-fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
+fn launch_app(file: &str, args: &str, dir: &str, launch_mode: i32) -> LaunchReport {
     use lunaseek_platform_windows::{LaunchMode, LaunchOutcome};
     let mode = LaunchMode::from_ui(launch_mode);
-    match lunaseek_platform_windows::launch(file, args, mode) {
+    match lunaseek_platform_windows::launch(file, args, dir, mode) {
         LaunchOutcome::Started => LaunchReport::Started,
         LaunchOutcome::Cancelled => LaunchReport::Cancelled,
         LaunchOutcome::Failed => LaunchReport::Failed,
@@ -1261,7 +1342,7 @@ fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
+fn launch_app(file: &str, args: &str, _dir: &str, launch_mode: i32) -> LaunchReport {
     let elevated = launch_mode == 2;
     if elevated {
         eprintln!("LunaSeek: macOS 应用不支持管理员模式");
@@ -1291,7 +1372,7 @@ fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
 }
 
 #[cfg(target_os = "linux")]
-fn launch_app(file: &str, args: &str, launch_mode: i32) -> LaunchReport {
+fn launch_app(file: &str, args: &str, _dir: &str, launch_mode: i32) -> LaunchReport {
     let elevated = launch_mode == 2;
     if elevated {
         eprintln!("LunaSeek: Linux 应用不支持管理员模式");
@@ -1342,7 +1423,7 @@ fn reveal_folder(ui: &MainWindow, path: &str, catalog: &CatalogRefresh) {
                 if !show_launcher(&ui, &catalog) {
                     return;
                 }
-                ui.set_notice("无法打开所在文件夹".into());
+                pin_notice(&ui, "无法打开所在文件夹".into());
                 ui.invoke_focus_query();
             }
         });
@@ -1378,6 +1459,7 @@ fn hide_launcher(ui: &MainWindow) {
     ui.set_custom_open(false);
     ui.invoke_hide_shelf();
     ui.set_notice(String::new().into());
+    ui.set_notice_pinned(false);
     ui.set_query(String::new().into());
     ui.set_results(ModelRc::from(Rc::new(VecModel::from(
         Vec::<ResultRow>::new(),
@@ -1402,6 +1484,12 @@ fn show_launcher(ui: &MainWindow, catalog: &CatalogRefresh) -> bool {
         return false;
     }
     catalog.request_scan();
+    ui.set_dark(use_dark());
+    if ui.window().with_winit_window(|_| ()).is_none() {
+        // 随登录启动后第一次唤起，系统窗口要到下一轮事件循环才建好。
+        finish_startup(ui.as_weak(), 0);
+        return true;
+    }
     position_window(ui);
     refresh_window_translucency(ui);
     focus_launcher(ui);
@@ -1430,6 +1518,27 @@ fn focus_launcher(ui: &MainWindow) {
 }
 
 fn position_window(ui: &MainWindow) {
+    #[cfg(windows)]
+    if let Some(area) = lunaseek_platform_windows::work_area_at_cursor() {
+        let width = f64::from(680.0 + 2.0 * ui.get_shadow_pad());
+        ui.window().with_winit_window(|window| {
+            use slint::winit_030::winit::dpi::PhysicalPosition;
+            let place = || {
+                let outer = (width * window.scale_factor()).round() as i32;
+                let x = area.left + (area.width - outer) / 2;
+                let y =
+                    area.top + (f64::from(area.height) * lunaseek_core::LAUNCHER_TOP_RATIO) as i32;
+                window.set_outer_position(PhysicalPosition::new(x, y));
+            };
+            let before = window.scale_factor();
+            place();
+            // 换到缩放不同的显示器后，窗口宽度变了，要重新居中。
+            if window.scale_factor() != before {
+                place();
+            }
+        });
+        return;
+    }
     ui.window().with_winit_window(|window| {
         use slint::winit_030::winit::dpi::PhysicalPosition;
         let Some(monitor) = window
@@ -1442,7 +1551,7 @@ fn position_window(ui: &MainWindow) {
         let size = monitor.size();
         let outer = window.outer_size();
         let x = origin.x + (size.width as i32 - outer.width as i32) / 2;
-        let y = origin.y + (size.height as f64 * 0.22) as i32;
+        let y = origin.y + (size.height as f64 * lunaseek_core::LAUNCHER_TOP_RATIO) as i32;
         window.set_outer_position(PhysicalPosition::new(x, y));
     });
 }
@@ -1487,22 +1596,9 @@ fn refresh_shelf_translucency(shelf: &CustomShelf) {
 
 #[cfg(windows)]
 fn refresh_window_translucency(ui: &MainWindow) {
-    let pad = ui.get_shadow_pad();
-    ui.window().with_winit_window(|window| {
-        hide_system_buttons(window);
-        window.set_transparent(true);
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = window.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-            return;
-        };
-        lunaseek_platform_windows::refresh_translucency(
-            win32.hwnd.get() as isize,
-            blur_inset(window, pad),
-        );
-    });
+    ui.window()
+        .with_winit_window(|window| window.set_transparent(true));
+    ui.set_acrylic(apply_native_effects(ui));
 }
 
 #[cfg(target_os = "macos")]
@@ -1569,6 +1665,14 @@ fn apply_native_effects(ui: &MainWindow) -> bool {
     lunaseek_platform_linux::apply_compositor_blur()
 }
 
+fn use_dark() -> bool {
+    match config().theme {
+        Theme::System => system_dark(),
+        Theme::Light => false,
+        Theme::Dark => true,
+    }
+}
+
 #[cfg(windows)]
 fn system_dark() -> bool {
     lunaseek_platform_windows::system_uses_dark()
@@ -1590,21 +1694,68 @@ fn foreground_is_ime() -> bool {
 }
 
 #[cfg(windows)]
-fn start_hotkey(on_press: impl Fn() + Send + Sync + 'static) {
-    lunaseek_platform_windows::listen_alt_space(on_press, || {
-        if let Err(error) = slint::invoke_from_event_loop(|| {
-            let _ = slint::quit_event_loop();
-        }) {
-            eprintln!("LunaSeek: 无法退出：{error}");
-        }
+fn start_hotkey(problem: Option<String>, summon: impl Fn(Summon) + Clone + Send + Sync + 'static) {
+    use lunaseek_platform_windows::{Hotkey, TrayActions};
+    let mut problem = problem;
+    let mut label = config().hotkey.clone();
+    let hotkey = Hotkey::parse(&label).unwrap_or_else(|| {
+        problem = Some(format!(
+            "config.toml 里的热键「{label}」无效，改用 {}。",
+            config::DEFAULT_HOTKEY
+        ));
+        label = config::DEFAULT_HOTKEY.into();
+        Hotkey::parse(config::DEFAULT_HOTKEY).expect("默认热键有效")
     });
+    let mut autostart = config().autostart.unwrap_or(false);
+    if let Some(enabled) = config().autostart {
+        if let Err(error) = register_autostart(enabled) {
+            autostart = false;
+            problem = problem.or(Some(error));
+        }
+    }
+    let toggle = summon.clone();
+    lunaseek_platform_windows::listen(
+        hotkey,
+        label,
+        autostart,
+        problem,
+        move || toggle(Summon::Toggle),
+        TrayActions {
+            show: Box::new(move || summon(Summon::Show)),
+            set_autostart: Box::new(|enabled| {
+                register_autostart(enabled)?;
+                if config::store_autostart(enabled) {
+                    Ok(())
+                } else {
+                    Err("无法写入 config.toml，下次启动会恢复原来的设置。".into())
+                }
+            }),
+            exit: Box::new(|| {
+                if let Err(error) = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                }) {
+                    eprintln!("LunaSeek: 无法退出：{error}");
+                }
+            }),
+        },
+    );
+}
+
+/// 调试版不登记，免得 `cargo run` 把 target 目录里的程序留在开机启动里。
+#[cfg(windows)]
+fn register_autostart(enabled: bool) -> Result<(), String> {
+    if cfg!(debug_assertions) {
+        return Ok(());
+    }
+    lunaseek_platform_windows::set_autostart(enabled)
 }
 
 #[cfg(target_os = "macos")]
 fn start_hotkey(
-    on_press: impl Fn() + Send + Sync + 'static,
+    _problem: Option<String>,
+    summon: impl Fn(Summon) + Send + Sync + 'static,
 ) -> Option<lunaseek_platform_macos::GlobalHotKeyManager> {
-    match lunaseek_platform_macos::listen_ctrl_option_space(on_press) {
+    match lunaseek_platform_macos::listen_ctrl_option_space(move || summon(Summon::Toggle)) {
         Ok(manager) => Some(manager),
         Err(error) => {
             eprintln!(
@@ -1616,7 +1767,7 @@ fn start_hotkey(
 }
 
 #[cfg(target_os = "linux")]
-fn start_hotkey(_on_press: impl FnMut() + Send + 'static) {}
+fn start_hotkey(_problem: Option<String>, _summon: impl Fn(Summon) + Send + 'static) {}
 
 #[cfg(all(test, target_os = "macos"))]
 #[allow(dead_code)]
@@ -1660,6 +1811,7 @@ pub(crate) fn verify_live_index_updates(ui: &MainWindow) -> std::thread::JoinHan
             keys: lunaseek_core::keys_from_names(name, name),
             launch_file: String::new(),
             launch_args: String::new(),
+            launch_dir: String::new(),
             can_elevate: false,
         };
         let first = record("CatalogFixture One");
@@ -1718,6 +1870,7 @@ pub(crate) fn verify_live_index_updates(ui: &MainWindow) -> std::thread::JoinHan
                 subtitle: String::new(),
                 launch_file: "/System/Applications/Utilities/Terminal.app".into(),
                 launch_args: String::new(),
+                launch_dir: String::new(),
                 can_elevate: false,
             }]
         ));

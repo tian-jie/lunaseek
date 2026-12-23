@@ -53,6 +53,8 @@ export component MainWindow inherits Window {
     in-out property <length> shadow-pad: 0px;
 
     in-out property <string> notice;
+    // 操作失败的提示。后台刷新结果时保留，用户改了查询才消失。
+    in-out property <bool> notice-pinned: false;
     callback query-changed(string);
     callback dismiss();
     // launch-mode: 0 = 登录用户, 1 = 进程用户 (Ctrl+Enter), 2 = UAC 提权

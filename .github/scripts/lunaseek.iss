@@ -1,6 +1,7 @@
 ; LunaSeek Windows installer (Inno Setup 6).
 ;
 ; Local build (from repo root, after `cargo build --release -p lunaseek`):
+;   powershell -File .github\scripts\stage-windows.ps1 -Exe target\release\lunaseek.exe -Destination dist
 ;   iscc .github\scripts\lunaseek.iss /DMyAppVersion=0.1.0
 ;
 ; CI passes absolute MySourceDir, MyAppVersion, and OutputDir.
@@ -12,7 +13,7 @@
   #define MyAppVersion "0.1.0"
 #endif
 #ifndef MySourceDir
-  #define MySourceDir "..\..\target\release"
+  #define MySourceDir "..\..\dist"
 #endif
 #ifndef OutputDir
   #define OutputDir "."
@@ -38,25 +39,37 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 WizardStyle=modern
 UninstallDisplayIcon={app}\lunaseek.exe
+; LunaSeek normally runs in the background, so upgrades must close it without asking.
+CloseApplications=force
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "startup"; Description: "Start LunaSeek when Windows starts"; GroupDescription: "Other:"; Flags: unchecked
 
 [Files]
 Source: "{#MySourceDir}\lunaseek.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; Older installers used a Startup shortcut. LunaSeek now registers itself under Run.
+Type: files; Name: "{userstartup}\{#MyAppName}.lnk"
+
+[Registry]
+; Written by LunaSeek itself; setup only removes it on uninstall.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LunaSeek"; Flags: uninsdeletevalue dontcreatekey
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\lunaseek.exe"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\lunaseek.exe"; Tasks: desktopicon
-Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\lunaseek.exe"; Tasks: startup
 
 [Run]
 Filename: "{app}\lunaseek.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
-[UninstallDelete]
-; User config lives under ProgramData and is kept on uninstall.
+[UninstallRun]
+; A running copy would lock its own files.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM lunaseek.exe"; Flags: runhidden; RunOnceId: "StopLunaSeek"
+
+; Settings, launch history and custom apps under LocalAppData and ProgramData are kept on uninstall.

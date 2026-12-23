@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::catalog::{interactive_login_sid, resolve_shortcut_launch};
+use crate::catalog::{interactive_login_sid, resolve_shortcut_for_session};
 use crate::{expand_environment, wide, LaunchOutcome};
 
 /// 非提升进程或未拿到会话用户时，直接 `open`；否则选链接令牌或 explorer 令牌。
@@ -60,16 +60,16 @@ pub fn login_token_missing_is_failure(strategy: LoginLaunchStrategy) -> bool {
     )
 }
 
-pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
+pub fn launch_as_login_user(file: &str, args: &str, dir: &str) -> LaunchOutcome {
     let elevated = process_is_elevated();
     let process_sid = current_process_user_sid();
     let session_sid = interactive_login_sid();
     let strategy =
         choose_login_launch_strategy(elevated, process_sid.as_deref(), session_sid.as_deref());
     match strategy {
-        LoginLaunchStrategy::ShellOpen => crate::shell_execute_open(file, args),
+        LoginLaunchStrategy::ShellOpen => crate::shell_execute_open(file, args, dir),
         LoginLaunchStrategy::LinkedToken => {
-            let launch_target = file;
+            let cwd = crate::working_directory_for_launch(file, dir);
             let (file, args) = resolve_for_token_launch(file, args);
             let session = session_sid.clone();
             launch_with_token(
@@ -77,7 +77,7 @@ pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
                     linked_login_token()
                         .or_else(|| session.as_deref().and_then(|sid| explorer_login_token(sid)))
                 },
-                launch_target,
+                &cwd,
                 &file,
                 &args,
             )
@@ -87,14 +87,9 @@ pub fn launch_as_login_user(file: &str, args: &str) -> LaunchOutcome {
                 Some(session) => session,
                 None => return LaunchOutcome::Failed,
             };
-            let launch_target = file;
+            let cwd = crate::working_directory_for_launch(file, dir);
             let (file, args) = resolve_for_token_launch(file, args);
-            launch_with_token(
-                || explorer_login_token(&session),
-                launch_target,
-                &file,
-                &args,
-            )
+            launch_with_token(|| explorer_login_token(&session), &cwd, &file, &args)
         }
     }
 }
@@ -106,14 +101,14 @@ fn resolve_for_token_launch(file: &str, args: &str) -> (String, String) {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
     {
-        if let Some((target, link_args)) = resolve_shortcut_launch(path) {
+        if let Some(resolved) = resolve_shortcut_for_session(path) {
             let merged_args = if args.is_empty() {
-                link_args
+                resolved.args
             } else {
                 args.to_string()
             };
             return (
-                expand_environment(&target),
+                expand_environment(&resolved.file),
                 expand_environment(&merged_args),
             );
         }
@@ -124,14 +119,14 @@ fn resolve_for_token_launch(file: &str, args: &str) -> (String, String) {
 
 fn launch_with_token(
     token_source: impl FnOnce() -> Option<HANDLE>,
-    launch_target: &str,
+    cwd: &str,
     file: &str,
     args: &str,
 ) -> LaunchOutcome {
     let Some(token) = token_source() else {
         return LaunchOutcome::Failed;
     };
-    let outcome = create_process_with_token(token, launch_target, file, args);
+    let outcome = create_process_with_token(token, cwd, file, args);
     unsafe {
         let _ = CloseHandle(token);
     }
@@ -415,12 +410,7 @@ fn search_path_executable(file: &str) -> Option<String> {
     None
 }
 
-fn create_process_with_token(
-    token: HANDLE,
-    launch_target: &str,
-    file: &str,
-    args: &str,
-) -> LaunchOutcome {
+fn create_process_with_token(token: HANDLE, cwd: &str, file: &str, args: &str) -> LaunchOutcome {
     unsafe {
         let executable = resolve_executable_for_launch(file);
         let mut command_line = wide(&command_line(&executable, args));
@@ -435,8 +425,7 @@ fn create_process_with_token(
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_SHOWNORMAL.0 as u16;
         let mut info = PROCESS_INFORMATION::default();
-        let cwd = crate::working_directory_for_launch(launch_target);
-        let cwd_wide = wide(&cwd);
+        let cwd_wide = wide(cwd);
         // 登录用户的配置文件已经加载。LOGON_WITH_PROFILE 会再次加载并因缺少
         // SeRestore/SeTcb 权限失败，子进程不会起来。
         let result = CreateProcessWithTokenW(

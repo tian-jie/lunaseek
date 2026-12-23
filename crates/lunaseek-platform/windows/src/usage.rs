@@ -11,7 +11,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-use crate::catalog::resolve_shortcut_launch;
+use crate::catalog::resolve_shortcut_as_process;
 
 /// 读取 Windows 自己记下的启动次数，供搜索把常用程序排到前面。
 pub fn usage_marks() -> Vec<UsageMark> {
@@ -52,8 +52,8 @@ fn push_mark(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
     {
-        resolve_shortcut_launch(Path::new(&expanded))
-            .map(|(file, _)| crate::expand_environment(&file))
+        resolve_shortcut_as_process(Path::new(&expanded))
+            .map(|file| crate::expand_environment(&file))
             .filter(|file| Path::new(file).is_file())
             .unwrap_or(expanded)
     } else {

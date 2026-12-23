@@ -23,6 +23,7 @@ harness = false
 lunaseek-core = { workspace = true }
 lunaseek-ui = { workspace = true }
 slint = { workspace = true }
+toml_edit = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 lunaseek-platform-windows = { workspace = true }

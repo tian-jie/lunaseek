@@ -3,8 +3,8 @@
 mod custom;
 pub use custom::{
     accept_path, custom_id, decode_custom_paths, encode_custom_paths, host_os, is_elf, is_macho,
-    is_pe, list_viewport, merge_installed, normalize_dropped_path, split_command_args,
-    CustomCatalog, CustomEntry, HostOs, MAX_SEARCH_RESULTS,
+    is_pe, list_viewport, max_list_px, merge_installed, normalize_dropped_path, split_command_args,
+    CustomCatalog, CustomEntry, HostOs, LAUNCHER_TOP_RATIO, MAX_SEARCH_RESULTS,
 };
 
 use std::collections::HashMap;
@@ -33,6 +33,8 @@ pub struct AppRecord {
     pub subtitle: String,
     pub launch_file: String,
     pub launch_args: String,
+    /// 快捷方式记录的起始位置。为空时用目标所在目录。
+    pub launch_dir: String,
     pub can_elevate: bool,
 }
 
@@ -324,6 +326,7 @@ mod tests {
             },
             launch_file: String::new(),
             launch_args: String::new(),
+            launch_dir: String::new(),
             can_elevate: false,
         }
     }

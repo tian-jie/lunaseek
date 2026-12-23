@@ -1,5 +1,5 @@
 # GitHub Release 发布时构建各平台产物并上传到 Release assets。
-# Windows：Inno Setup 安装包 + Portable zip（仅 exe，解压即用）。
+# Windows：Inno Setup 安装包 + Portable zip（exe 加 VC 运行库，解压即用）。
 name: Release
 
 on:
@@ -59,6 +59,11 @@ jobs:
             libegl1-mesa-dev \
             libssl-dev \
             zip
+
+      # 测试不过就不出 Windows 包。
+      - name: Test
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --locked
 
       - name: Build
         run: cargo build --release --locked -p lunaseek --target ${{ matrix.target }}

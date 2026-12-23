@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn extended_path_and_store_app_both_yield_pixels() {
+    fn extended_path_yields_pixels() {
         let current = std::env::current_exe().expect("test executable");
         let extended = format!(r"\\?\{}", current.display());
         let record = lunaseek_core::AppRecord {
@@ -245,12 +245,23 @@ mod tests {
             subtitle: String::new(),
             launch_file: extended,
             launch_args: String::new(),
+            launch_dir: String::new(),
             can_elevate: true,
         };
         let icon = super::icon_for(&record).expect("executable icon");
         assert!(icon.width >= 16 && icon.height >= 16);
         assert!(icon.pixels.iter().any(|byte| *byte != 0));
+    }
 
+    #[test]
+    #[ignore = "需要装有商店版记事本"]
+    fn store_app_yields_pixels() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
         let notepad = lunaseek_core::AppRecord {
             id: lunaseek_core::AppId("pkg:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into()),
             title: "Notepad".into(),
@@ -258,6 +269,7 @@ mod tests {
             subtitle: "notepad.exe".into(),
             launch_file: "explorer.exe".into(),
             launch_args: r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+            launch_dir: String::new(),
             can_elevate: false,
         };
         let icon = super::icon_for(&notepad).expect("notepad store icon");

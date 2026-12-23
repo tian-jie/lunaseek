@@ -15,7 +15,9 @@
 - **系统外观。** 无边框、置顶、透明窗口。Windows 11 用 Acrylic 和系统圆角，Windows 10 用 Acrylic；macOS 用 Vibrancy；Linux 在没有统一模糊协议时用半透明实色。跟随 Windows 浅色 / 深色主题。
 - **离线。** 不发网络请求。图标只留在内存。
 
-尚未接通：单实例、开机启动、配置文件、托盘里的「显示 / 开机启动」、macOS 菜单栏退出、Linux 全局热键和系统应用索引。Linux 目前可以打开窗口，并搜索用户手动加入的程序。
+- **常驻。** Windows 上默认随登录启动，启动时不弹窗口；再开一次会唤起已有的那个。托盘菜单有「显示 / 开机启动 / 退出」，热键、主题和结果数在 `config.toml` 里改。
+
+尚未接通：macOS 的开机启动、配置文件和菜单栏退出，Linux 全局热键和系统应用索引。Linux 目前可以打开窗口，并搜索用户手动加入的程序。
 
 ## 技术栈
 
@@ -54,7 +56,7 @@ LunaSeek/
 | 线程 | 职责 |
 | --- | --- |
 | UI / winit | 绘制、输入、在已发布快照上查询 |
-| Windows 消息 | `Alt+Space`、通知区域图标、右键「退出」 |
+| Windows 消息 | 全局热键、通知区域图标和右键菜单 |
 | `lunaseek-app-index` | 全量扫描、去抖后重扫、合并使用频率 |
 | 开始菜单监视（Windows） | 每个开始菜单目录一个线程，阻塞在 `ReadDirectoryChangesW` |
 | 图标 | Windows 跟在扫描后解码新程序；macOS 按当前最多 16 条结果按需加载 |
@@ -80,7 +82,7 @@ sudo apt-get install --no-install-recommends -y \
 cargo run -p lunaseek
 ```
 
-`cargo run` 会直接打开窗口。热键被占用时进程保持运行，并在控制台打印注册失败。启动时带上初始查询：
+`cargo run` 会直接打开窗口。先退出正在运行的 LunaSeek，否则只会唤起那一个。调试版不登记开机启动。热键被占用时进程保持运行，并弹出托盘通知。启动时带上初始查询：
 
 ```powershell
 $env:LUNASEEK_QUERY = "微信"
@@ -97,7 +99,7 @@ LUNASEEK_QUERY=Safari cargo run -p lunaseek
 cargo build --release -p lunaseek
 ```
 
-GitHub Release 会打出 Windows x64 的安装包和便携 zip、macOS Apple Silicon / Intel zip，以及 Linux x64 zip。
+GitHub Release 会打出 Windows x64 的安装包和便携 zip、macOS Apple Silicon / Intel zip，以及 Linux x64 zip。Windows 包里 `lunaseek.exe` 旁边带着 VC 运行库的 DLL，要放在一起。
 
 键盘：
 
@@ -116,6 +118,7 @@ GitHub Release 会打出 Windows x64 的安装包和便携 zip、macOS Apple Sil
 | 平台 | 路径 | 内容 |
 | --- | --- | --- |
 | Windows | `%ProgramData%\LunaSeek\custom-apps.json` | 自定义程序。旧的 `%LOCALAPPDATA%\LunaSeek\custom-apps.json` 在新文件不存在时复制一次 |
+| Windows | `%LOCALAPPDATA%\LunaSeek\config.toml` | 热键、主题、最大结果数、开机启动。首次运行时在登录用户的目录里生成，改完重启 LunaSeek 生效 |
 | Windows | `%LOCALAPPDATA%\LunaSeek\launches.txt` | 成功启动记录，每行 `毫秒<TAB>程序 ID`，只保留 30 天 |
 | macOS | `~/Library/Application Support/LunaSeek/custom-apps.json` | 自定义程序 |
 | macOS | `~/Library/Caches/LunaSeek/applications-v1.json` | 应用索引缓存 |
@@ -124,12 +127,17 @@ GitHub Release 会打出 Windows x64 的安装包和便携 zip、macOS Apple Sil
 测试：
 
 ```powershell
-cargo test -p lunaseek-core
-cargo test -p lunaseek-platform-windows
-cargo test -p lunaseek --bin lunaseek
+cargo test --workspace
 ```
 
-macOS 上还可以跑 `cargo test -p lunaseek-platform-macos` 和 `cargo test -p lunaseek --test macos-window`。core 的匹配测试不读本机开始菜单。
+单元测试不依赖本机装了什么。端到端测试在 Windows Sandbox 里操作真正的程序，分别以登录用户和另一个管理员的身份运行。GitHub 的机器上跑不了，发布前在本机跑：
+
+```powershell
+.\tests\sandbox\run.ps1
+.\tests\sandbox\run.ps1 -Baseline v1.0.2   # 同时证明这些用例在旧版本上会失败
+```
+
+macOS 上还可以跑 `cargo test -p lunaseek --test macos-window`。
 
 ## 隐私与合规
 
